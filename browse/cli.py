@@ -56,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     install_parser.set_defaults(handler=cmd_install)
 
-    skills_parser = subparsers.add_parser("install-skills", help="Install Claude/Codex skills")
+    skills_parser = subparsers.add_parser("install-skills", help="Install bundled skills")
     skills_parser.add_argument("--target", choices=["claude", "codex", "agy", "tools", "all"], default="all")
     op = skills_parser.add_mutually_exclusive_group()
     op.add_argument("--plan", action="store_true", help="Print intended files without writing")
@@ -240,7 +240,11 @@ def cmd_install_skills(args) -> CommandResult:
     if getattr(args, "json", False) or getattr(args, "plan", False) or getattr(args, "uninstall", False):
         return CommandResult(exit_code=run_install_contract(args))
     target = getattr(args, "target", "all") if args is not None else "all"
-    installed = install_skills() if target == "all" else install_skills(target=target)
+    install_root = getattr(args, "install_root", None) if args is not None else None
+    if install_root is not None:
+        installed = install_skills(target=target, install_root=install_root)
+    else:
+        installed = install_skills() if target == "all" else install_skills(target=target)
     if not installed:
         return CommandResult(exit_code=0, message=NO_SUPPORTED_CLIS_MESSAGE)
 

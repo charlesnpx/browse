@@ -16,10 +16,10 @@ Run every `browse` command with your shell command tool. When this skill is in u
    ```bash
    browse session status || BROWSE_CHROME_CHANNEL=chrome browse chrome --background
    ```
-   `BROWSE_CHROME_CHANNEL=chrome` is required on macOS — Playwright's bundled Chromium is unsigned and AMFI kills it on launch. `--background` detaches the supervisor and returns once the daemon socket is responsive (or fails fast with a log path).
+   `BROWSE_CHROME_CHANNEL=chrome` is required on macOS — Playwright's bundled Chromium is unsigned and AMFI kills it on launch. If Google Chrome is not installed and the user set up browse with `browse install --bundled-chromium`, start it with `browse chrome --background` instead. `--background` detaches the supervisor and returns once the daemon socket is responsive (or fails fast with a log path).
 
    If the app needs auth, instruct the user to sign in inside the visible Chrome window after the supervisor starts.
-3. Use `browse inspect` first. Choose `target_id`s from the semantic JSON output.
+3. Run `browse url` to see which page is selected. A running session may still show a page from an earlier task. If it is not the requested page, run `browse open "<url>"`, and confirm the destination after any sign-in. Then run `browse inspect` and choose `target_id`s from its semantic JSON output.
 4. Prefer short loops: inspect → action → inspect.
 5. Use primitives for clear single-step actions:
    - `browse click <target_id>`
@@ -31,7 +31,7 @@ Run every `browse` command with your shell command tool. When this skill is in u
    - `browse pick-date <target_id> 2026-04-30`
    - `browse submit`
 7. Use `--if-version` when acting on a previously observed state.
-8. Use `browse screenshot --output /tmp/page.png` or `browse snapshot --output /tmp/page.png` before claiming visual success.
+8. Capture the verified state with `browse screenshot --output /tmp/page.png` before claiming visual success. Do not use `browse snapshot` for this: when a base URL is configured it navigates there first and discards the state you just set up.
 9. Inspect the JSON response and open any written screenshot file to look at it before reporting results.
 
 ## Notes

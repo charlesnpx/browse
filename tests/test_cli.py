@@ -115,6 +115,23 @@ class CliParsingTest(unittest.TestCase):
         mock_load_config.assert_called_once_with()
         self.assertIn("Config already exists. Run `browse config` to update it.", result.message)
 
+    def test_install_skills_cli_honors_install_root_without_json(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir) / "home"
+            stage = Path(tmpdir) / "stage"
+            home.mkdir()
+            args = cli.build_parser().parse_args(
+                ["install-skills", "--install", "--target", "agy", "--install-root", str(stage)]
+            )
+            with mock.patch("browse.skills.Path.home", return_value=home):
+                result = cli.cmd_install_skills(args)
+
+            self.assertEqual(result.exit_code, 0)
+            self.assertTrue((stage / ".gemini" / "config" / "skills" / "browse" / "SKILL.md").exists())
+            self.assertFalse((home / ".gemini").exists())
+
     @mock.patch("browse.cli.install_skills", return_value=[])
     def test_install_skills_uses_friendly_no_cli_message(self, _mock_install_skills):
         result = cli.cmd_install_skills(None)
