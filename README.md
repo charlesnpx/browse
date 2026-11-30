@@ -8,7 +8,7 @@ Version `0.2.0` centers on:
 - your installed Chrome/Chromium binary as the browser engine
 - a dedicated `browse` profile for auth/session continuity
 - a long-lived session daemon with JSON-first action commands
-- explicit-use Claude/Codex skills
+- explicit-use Claude/Codex/Antigravity skills
 
 ## Install
 
@@ -31,7 +31,7 @@ browse init
 `browse init`:
 - verifies Playwright importability
 - verifies a system Chrome/Chromium binary is discoverable
-- installs bundled Claude/Codex skills
+- installs bundled Claude/Codex/Antigravity skills
 - runs first-time interactive config if needed
 
 By default, `browse` does **not** install Playwright's bundled Chromium. If you do not have Chrome/Chromium installed in a standard location, use the explicit fallback:
@@ -161,6 +161,7 @@ browse install-skills --install --target all --json --install-root /tmp/browse-s
 Installed locations:
 - Claude: `~/.claude/skills/browse/SKILL.md`
 - Codex: `~/.codex/skills/browse/`
+- Antigravity (agy): `~/.gemini/config/skills/browse/SKILL.md`
 
 `--install-root` is for delegated installers such as `mise-en-place`; it stages
 files under the supplied directory as if it were `$HOME` and reports those

@@ -18,19 +18,19 @@ Use this skill only for explicit browser verification.
 
    If the app needs auth, instruct the user to sign in inside the visible Chrome window after the supervisor starts.
 3. Use `browse inspect` first. Choose `target_id`s from the semantic JSON output.
-5. Prefer short loops: inspect → action → inspect.
-6. Use primitives for clear single-step actions:
+4. Prefer short loops: inspect → action → inspect.
+5. Use primitives for clear single-step actions:
    - `browse click <target_id>`
    - `browse type <target_id> "..."`
    - `browse press Enter`
    - `browse wait --target <target_id>`
-7. Use composites for hostile widgets:
+6. Use composites for hostile widgets:
    - `browse choose <target_id> "Completed"`
    - `browse pick-date <target_id> 2026-04-30`
    - `browse submit`
-8. Use `--if-version` when acting on a previously observed state.
-9. Use `browse screenshot --output /tmp/page.png` or `browse snapshot --output /tmp/page.png` before claiming visual success.
-10. Inspect the JSON response and any written screenshot before reporting results.
+7. Use `--if-version` when acting on a previously observed state.
+8. Use `browse screenshot --output /tmp/page.png` or `browse snapshot --output /tmp/page.png` before claiming visual success.
+9. Inspect the JSON response and any written screenshot before reporting results.
 
 ## Notes
 

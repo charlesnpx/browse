@@ -12,11 +12,11 @@ from typing import Any, Literal
 
 
 NO_SUPPORTED_CLIS_MESSAGE = (
-    "  No supported CLIs found (claude, codex).\n"
-    "  Install Claude Code or Codex CLI first."
+    "  No supported CLIs found (claude, codex, agy).\n"
+    "  Install Claude Code, Codex CLI, or Antigravity CLI first."
 )
 
-Target = Literal["claude", "codex", "tools", "all"]
+Target = Literal["claude", "codex", "agy", "tools", "all"]
 Operation = Literal["plan", "install", "uninstall"]
 
 
@@ -74,6 +74,7 @@ def _target_specs(target: Target = "all", install_root: str | None = None) -> di
     specs = {
         "claude": [(bundle / "SKILL.md", home / ".claude" / "skills" / "browse" / "SKILL.md")],
         "codex": [(bundle / "codex", codex_home / "skills" / "browse")],
+        "agy": [(bundle / "agy" / "SKILL.md", home / ".gemini" / "config" / "skills" / "browse" / "SKILL.md")],
     }
     if target == "all":
         return specs
