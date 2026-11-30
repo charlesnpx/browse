@@ -17,20 +17,20 @@ Use this skill only for explicit browser verification.
    `BROWSE_CHROME_CHANNEL=chrome` is required on macOS — Playwright's bundled Chromium is unsigned and AMFI kills it on launch. `--background` detaches the supervisor and returns once the daemon socket is responsive (or fails fast with a log path).
 
    If the app needs auth, instruct the user to sign in inside the visible Chrome window after the supervisor starts.
-3. Use `browse inspect` first. Choose `target_id`s from the semantic JSON output.
-5. Prefer short loops: inspect → action → inspect.
-6. Use primitives for clear single-step actions:
+3. Run `browse url` to see which page is selected. A running session may still show a page from an earlier task. If it is not the requested page, run `browse open "<url>"`, and confirm the destination after any sign-in. Then run `browse inspect` and choose `target_id`s from its semantic JSON output.
+4. Prefer short loops: inspect → action → inspect.
+5. Use primitives for clear single-step actions:
    - `browse click <target_id>`
    - `browse type <target_id> "..."`
    - `browse press Enter`
    - `browse wait --target <target_id>`
-7. Use composites for hostile widgets:
+6. Use composites for hostile widgets:
    - `browse choose <target_id> "Completed"`
    - `browse pick-date <target_id> 2026-04-30`
    - `browse submit`
-8. Use `--if-version` when acting on a previously observed state.
-9. Use `browse screenshot --output /tmp/page.png` or `browse snapshot --output /tmp/page.png` before claiming visual success.
-10. Inspect the JSON response and any written screenshot before reporting results.
+7. Use `--if-version` when acting on a previously observed state.
+8. Capture the verified state with `browse screenshot --output /tmp/page.png` before claiming visual success. Do not use `browse snapshot` for this: when a base URL is configured it navigates there first and discards the state you just set up.
+9. Inspect the JSON response and any written screenshot before reporting results.
 
 ## Notes
 
