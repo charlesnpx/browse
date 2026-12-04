@@ -55,6 +55,17 @@ class SkillInstallTest(unittest.TestCase):
         self.assertEqual(meta["name"], "browse")
         self.assertTrue(meta["description"])
 
+    def test_plan_lists_the_same_files_install_reports(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stage = str(Path(tmpdir) / "stage")
+            planned = delegated_result("plan", install_root=stage)
+            installed = delegated_result("install", perform=True, install_root=stage)
+            for target in ("claude", "codex", "agy"):
+                self.assertEqual(
+                    [f["path"] for f in planned["targets"][target]["files"]],
+                    [f["path"] for f in installed["targets"][target]["files"]],
+                )
+
     def test_delegated_result_accepts_tools_target_without_files(self):
         result = delegated_result("plan", "tools")
 

@@ -127,12 +127,12 @@ def delegated_result(
                 _remove_path(dst)
 
         files: list[dict[str, str]] = []
-        for _src, dst in pairs:
+        for src, dst in pairs:
             if operation == "plan":
-                if dst.suffix:
-                    files.append({"path": str(dst.expanduser().resolve())})
+                if src.is_dir():
+                    for p in sorted(x for x in src.rglob("*") if x.is_file()):
+                        files.append({"path": str((dst / p.relative_to(src)).expanduser().resolve())})
                 else:
-                    # Directory payloads are represented by the directory root at plan time.
                     files.append({"path": str(dst.expanduser().resolve())})
             elif operation == "install":
                 files.extend(_records_for_dst(dst, include_hash=True))
