@@ -1507,10 +1507,11 @@ def wait_for_daemon(port: int, timeout_seconds: float = 5.0, process: subprocess
 def check_daemon_version(response: dict[str, Any], port: int) -> dict[str, Any]:
     daemon_version = response.get("version")
     if response.get("ok") and daemon_version != __version__:
+        stop_cmd = "browse session stop" if port == DEFAULT_PORT else f"browse session stop --port {port}"
         raise BrowseError(
-            f"The browse daemon on port {port} is version {daemon_version or 'unknown (older than 0.4.1)'}, "
-            f"but this CLI is version {__version__}. Close the browse Chrome window (or run "
-            "`browse chrome --cleanup`), then start it again with `browse chrome --background`."
+            f"The browse daemon on port {port} is version {daemon_version or 'unknown'}, "
+            f"but this CLI is version {__version__}. Run `{stop_cmd}`, "
+            "then start it again with `browse chrome --background`."
         )
     return response
 

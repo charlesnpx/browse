@@ -664,6 +664,28 @@ class EnsureDaemonRunningTest(unittest.TestCase):
                     daemon_module.ensure_daemon_running(9222)
             launch.assert_not_called()
 
+    def test_child_python_ignores_browse_package_in_cwd(self):
+        import os
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from browse import daemon as daemon_module
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shadow = Path(tmpdir) / "browse"
+            shadow.mkdir()
+            (shadow / "__init__.py").write_text("raise RuntimeError('shadowed browse imported')\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"PYTHONPATH": ""}):
+                result = subprocess.run(
+                    daemon_module.child_python_command("browse.daemon", "--help"),
+                    cwd=tmpdir,
+                    env=daemon_module.child_python_env(),
+                    capture_output=True,
+                    text=True,
+                )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("serve", result.stdout)
+
 
 class FrameworkPluginTest(unittest.TestCase):
     def test_framework_config_aggregates_registered_plugin_hints(self):

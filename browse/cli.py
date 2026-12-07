@@ -28,6 +28,7 @@ from browse.config import (
 from browse.daemon import (
     DEFAULT_IDLE_TIMEOUT_SECONDS,
     ROUTE_ABORT_CODES,
+    check_daemon_version,
     child_python_command,
     child_python_env,
     ensure_daemon_running,
@@ -357,7 +358,6 @@ def _spawn_chrome_supervisor_detached(config: BrowserLaunchConfig) -> CommandRes
     already running on this port, no new supervisor is spawned — that's already
     a healthy state.
     """
-    import os
     import subprocess
     import time
 
@@ -365,7 +365,7 @@ def _spawn_chrome_supervisor_detached(config: BrowserLaunchConfig) -> CommandRes
 
     # Already running?
     try:
-        send_request(config.port, "status", {}, timeout=2.0)
+        check_daemon_version(send_request(config.port, "status", {}, timeout=2.0), config.port)
         return CommandResult(
             exit_code=0,
             data={
