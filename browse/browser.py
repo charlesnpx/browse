@@ -249,9 +249,19 @@ class _PersistentBrowserAdapter:
 
     def __init__(self, context: object):
         self._context = context
+        self._closed = False
+        try:
+            context.on("close", self._mark_closed)
+        except Exception:
+            pass
+
+    def _mark_closed(self, *_args: object) -> None:
+        self._closed = True
 
     @property
     def contexts(self) -> list[object]:
+        if self._closed:
+            return []
         try:
             _ = self._context.pages  # raises if context is closed
             return [self._context]
@@ -413,6 +423,12 @@ def cleanup_browse_chrome_processes(profile_dir: Path) -> dict[str, object]:
     pids = find_chrome_pids_using_profile(profile_dir)
     terminated: list[int] = []
     failed: list[dict[str, object]] = []
+    tracked = set(pids)
+
+    def alive() -> list[int]:
+        running = {pid for pid, _ppid, _args in _list_processes()}
+        tracked.update(find_chrome_pids_using_profile(profile_dir))
+        return sorted(tracked & running)
 
     for pid in pids:
         try:
@@ -426,11 +442,11 @@ def cleanup_browse_chrome_processes(profile_dir: Path) -> dict[str, object]:
     if terminated:
         deadline = time.time() + 3.0
         while time.time() < deadline:
-            if not find_chrome_pids_using_profile(profile_dir):
+            if not alive():
                 break
             time.sleep(0.2)
 
-    remaining = find_chrome_pids_using_profile(profile_dir)
+    remaining = alive()
     for pid in remaining:
         try:
             os.kill(pid, _signal.SIGKILL)
@@ -439,7 +455,7 @@ def cleanup_browse_chrome_processes(profile_dir: Path) -> dict[str, object]:
         except PermissionError as exc:
             failed.append({"pid": pid, "error": str(exc)})
 
-    final = find_chrome_pids_using_profile(profile_dir)
+    final = alive()
     return {
         "profile_dir": str(profile_dir),
         "terminated_pids": terminated,

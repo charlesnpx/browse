@@ -358,7 +358,7 @@ def _spawn_chrome_supervisor_detached(config: BrowserLaunchConfig) -> CommandRes
     import subprocess
     import time
 
-    from browse.protocol import send_request, DaemonClientError
+    from browse.protocol import send_request, DaemonClientError, DaemonNotRunningError
 
     # Already running?
     try:
@@ -371,8 +371,18 @@ def _spawn_chrome_supervisor_detached(config: BrowserLaunchConfig) -> CommandRes
                 "port": config.port,
             },
         )
-    except DaemonClientError:
+    except DaemonNotRunningError:
         pass
+    except DaemonClientError as exc:
+        return CommandResult(
+            exit_code=1,
+            data={
+                "command": "chrome-background",
+                "status": "busy",
+                "port": config.port,
+                "message": f"A browse daemon is already listening on port {config.port} but did not answer: {exc}",
+            },
+        )
 
     log_path = config.profile_dir.expanduser() / "supervisor.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)

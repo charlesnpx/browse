@@ -287,8 +287,7 @@ class DaemonTest(unittest.TestCase):
             locator.input_value.return_value = "2026"
             self.assertIsNot(self.daemon._verify_date_value(managed, "t", date(2026, 4, 5), "2026-04-05")["ok"], True)
 
-    def test_submit_prefers_exact_name_and_ignores_word_fragments(self):
-        names = ["Book", "Save Draft", "Save"]
+    def _run_submit(self, scope_names, page_names=()):
         clicked = []
 
         class Button(FakeLocator):
@@ -296,10 +295,12 @@ class DaemonTest(unittest.TestCase):
                 clicked.append(self.name)
 
         class Scope:
-            first = None
+            def __init__(self, names):
+                self.names = names
+                self.first = self
 
             def get_by_role(self, role, name=None, exact=None):
-                matches = [n for n in names if name.search(n)]
+                matches = [n for n in self.names if name.search(n)]
                 button = Button(name=matches[0]) if matches else None
 
                 class Result:
@@ -310,10 +311,23 @@ class DaemonTest(unittest.TestCase):
 
                 return Result()
 
-        scope = Scope()
-        scope.first = scope
+        scope = Scope(scope_names)
         self.page.locator = lambda _selector: scope
-        self.daemon.handle("submit", {})
+        self.page.get_by_role = Scope(page_names).get_by_role
+        self.page.evaluate = lambda script, *args: "#dialog" if script == TOP_SCOPE_JS else FakePage.evaluate(self.page, script, *args)
+        response = self.daemon.handle("submit", {})
+        return response, clicked
+
+    def test_submit_prefers_exact_name_and_ignores_word_fragments(self):
+        _response, clicked = self._run_submit(["Book", "Save Draft", "Save"])
+        self.assertEqual(clicked, ["Save"])
+        _response, clicked = self._run_submit(["Book", "Save Draft"])
+        self.assertEqual(clicked, ["Save Draft"])
+        with self.assertRaisesRegex(DaemonProtocolError, "submit"):
+            self._run_submit(["Book"])
+
+    def test_submit_falls_back_to_page_when_scope_has_no_button(self):
+        _response, clicked = self._run_submit(["Edit"], page_names=["Save"])
         self.assertEqual(clicked, ["Save"])
 
     def test_assert_version_detects_external_state_change(self):

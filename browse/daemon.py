@@ -740,6 +740,10 @@ class BrowseDaemon:
                     locator = base.get_by_role(recipe.role, name=recipe.name, exact=True)
                     count = locator.count()
                     if not count:
+                        whole_name = re.compile(rf"^\s*{re.escape(recipe.name)}\s*$", re.IGNORECASE)
+                        locator = base.get_by_role(recipe.role, name=whole_name)
+                        count = locator.count()
+                    if not count:
                         locator = base.get_by_role(recipe.role, name=recipe.name)
                         count = locator.count()
                     if count:
@@ -1030,9 +1034,11 @@ class BrowseDaemon:
         for managed in list(self.pages.values()):
             try:
                 managed.page.wait_for_timeout(1)
-                return
+                break
             except Exception:
                 continue
+        if self.watch_browser and self.browser is not None and not self.browser.contexts:
+            self.should_stop = True
         # No usable tab: any round trip to the driver still dispatches events,
         # including the context "close" event the supervisor waits for.
         for context in list(self.browser.contexts):
@@ -1088,7 +1094,8 @@ class BrowseDaemon:
         return self._make_response(command="screenshot", managed=managed, payload={"output": str(output)})
 
     def _cmd_console(self, managed: ManagedPage, params: dict[str, Any]) -> dict[str, Any]:
-        limit = int(params.get("limit") or 50)
+        raw_limit = params.get("limit")
+        limit = 50 if raw_limit is None else int(raw_limit)
         if limit < 1:
             raise DaemonProtocolError("invalid_limit", "--limit must be at least 1.")
         self._sync_state_version(managed)
@@ -1384,14 +1391,17 @@ class BrowseDaemon:
             scope_selector = page.evaluate(TOP_SCOPE_JS, self._framework_opts())
         except Exception:
             scope_selector = None
-        base = page.locator(scope_selector).first if scope_selector else page
-        locator = None
         patterns = [re.compile(rf"^\s*{re.escape(name)}\s*$", re.IGNORECASE) for name in SUBMIT_BUTTON_NAMES]
         patterns += [re.compile(rf"^\W*{re.escape(name)}\b", re.IGNORECASE) for name in SUBMIT_BUTTON_NAMES]
-        for pattern in patterns:
-            match = base.get_by_role("button", name=pattern)
-            if match.count():
-                locator = match.first
+        bases = [page.locator(scope_selector).first, page] if scope_selector else [page]
+        locator = None
+        for base in bases:
+            for pattern in patterns:
+                match = base.get_by_role("button", name=pattern)
+                if match.count():
+                    locator = match.first
+                    break
+            if locator is not None:
                 break
         if locator is None:
             raise DaemonProtocolError("submit_not_found", "Could not find a primary submit/save button in the current scope.")

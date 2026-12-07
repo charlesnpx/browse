@@ -94,18 +94,23 @@ class BrowserHelpersTest(unittest.TestCase):
 
     @mock.patch("browse.browser.time.sleep", return_value=None)
     @mock.patch("browse.browser.os.kill")
+    @mock.patch("browse.browser._list_processes")
     @mock.patch("browse.browser.find_chrome_pids_using_profile")
-    def test_cleanup_browse_chrome_processes_terminates_then_kills_remaining(self, mock_find, mock_kill, _mock_sleep):
-        # 1: initial scan; 2: post-SIGTERM still has 200; 3: still 200 → break;
-        # 4: SIGKILL loop scan; 5: final scan after kill.
-        call_results = [
-            [100, 200, 300],
-            [200],
-            [],
-            [200],
-            [],
-        ]
-        mock_find.side_effect = lambda _profile_dir: call_results.pop(0) if call_results else []
+    def test_cleanup_kills_helpers_that_outlive_the_parent(self, mock_find, mock_list, mock_kill, _mock_sleep):
+        # After the parent exits, helper 200 is reparented and no longer found
+        # through the profile argv, but it is still running.
+        scans = [[100, 200, 300]]
+        mock_find.side_effect = lambda _profile_dir: scans.pop(0) if scans else []
+        live = {"pids": {100, 200, 300}}
+        mock_list.side_effect = lambda: [(pid, 1, "") for pid in live["pids"]]
+
+        def kill(pid, sig):
+            if sig == 15 and pid != 200:
+                live["pids"].discard(pid)
+            if sig == 9:
+                live["pids"].discard(pid)
+
+        mock_kill.side_effect = kill
 
         with tempfile.TemporaryDirectory() as tmpdir:
             profile_dir = Path(tmpdir) / "profile"
