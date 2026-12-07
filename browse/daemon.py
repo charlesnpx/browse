@@ -3,13 +3,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,22 @@ from browse.protocol import DaemonResponse, json_safe, session_socket_path
 
 DEFAULT_IDLE_TIMEOUT_SECONDS = 900
 ROUTE_PUMP_INTERVAL_SECONDS = 0.05
+AFTER_STATE_TIMEOUT_MS = 1000
+DATE_VALUE_FORMATS = (
+    "%Y-%m-%d",
+    "%Y/%m/%d",
+    "%m/%d/%Y",
+    "%d/%m/%Y",
+    "%m-%d-%Y",
+    "%d-%m-%Y",
+    "%d.%m.%Y",
+    "%m/%d/%y",
+    "%b %d, %Y",
+    "%B %d, %Y",
+    "%d %b %Y",
+    "%d %B %Y",
+)
+SUBMIT_BUTTON_NAMES = ("save", "submit", "ok", "apply", "done", "update")
 ROUTE_ABORT_CODES = frozenset(
     {
         "aborted",
@@ -45,10 +62,7 @@ ROUTE_ABORT_CODES = frozenset(
     }
 )
 
-INSPECT_JS = r"""
-(opts) => {
-  const MAX_ITEMS = 120;
-  const INCLUDE_OFFSCREEN = !!(opts && opts.includeOffscreen);
+SCOPE_HELPERS_JS = r"""
   const baseScopeSelectors = [
     '[role="dialog"]',
     '[role="listbox"]',
@@ -58,6 +72,88 @@ INSPECT_JS = r"""
   ];
   const extraOverlay = (opts && Array.isArray(opts.overlaySelectors)) ? opts.overlaySelectors : [];
   const scopeSelectors = baseScopeSelectors.concat(extraOverlay);
+  const cssEscape = (value) => {
+    if (globalThis.CSS && CSS.escape) return CSS.escape(value);
+    return String(value).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+  };
+  const isVisible = (el, includeOffscreen = true) => {
+    if (!el || !(el instanceof Element)) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    if (!includeOffscreen) {
+      if (rect.bottom <= 0 || rect.right <= 0) return false;
+      if (rect.top >= window.innerHeight || rect.left >= window.innerWidth) return false;
+    }
+    return true;
+  };
+  const cssPath = (el) => {
+    if (!el || el.nodeType !== 1) return null;
+    if (el.id) return `#${cssEscape(el.id)}`;
+    const segments = [];
+    let node = el;
+    while (node && node.nodeType === 1 && node !== document.body) {
+      const tag = node.tagName.toLowerCase();
+      const parent = node.parentElement;
+      if (!parent) { segments.unshift(tag); break; }
+      const siblings = Array.from(parent.children).filter((c) => c.tagName === node.tagName);
+      const index = siblings.indexOf(node) + 1;
+      segments.unshift(`${tag}:nth-of-type(${index})`);
+      node = parent;
+    }
+    segments.unshift('body');
+    return segments.join(' > ');
+  };
+  // Elements from the root down that set a z-index and create a stacking context.
+  const stackingChain = (el) => {
+    const chain = [];
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.zIndex === 'auto') continue;
+      const z = parseInt(style.zIndex, 10);
+      if (Number.isNaN(z)) continue;
+      const parentDisplay = node.parentElement ? getComputedStyle(node.parentElement).display : '';
+      if (style.position !== 'static' || /flex|grid/.test(parentDisplay)) chain.push({ el: node, z });
+    }
+    return chain.reverse();
+  };
+  const zIndexOf = (el) => {
+    const chain = stackingChain(el);
+    return chain.length ? chain[0].z : 0;
+  };
+  const domOrder = (a, b) => {
+    if (a.contains(b)) return -1;
+    if (b.contains(a)) return 1;
+    return (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? 1 : -1;
+  };
+  // Compare stacking contexts from the root down. Higher z-index first. On a
+  // tie, an ancestor sorts before its descendants; otherwise the later DOM node
+  // (usually a later portal) sorts first.
+  const compareScopes = (a, b) => {
+    if (a === b) return 0;
+    const ca = stackingChain(a);
+    const cb = stackingChain(b);
+    for (let i = 0; i < Math.max(ca.length, cb.length); i++) {
+      const sa = ca[i];
+      const sb = cb[i];
+      if (sa && sb && sa.el === sb.el) continue;
+      const dz = (sb ? sb.z : 0) - (sa ? sa.z : 0);
+      if (dz) return dz;
+      const na = sa ? sa.el : a;
+      const nb = sb ? sb.el : b;
+      if (na !== nb) return domOrder(na, nb);
+    }
+    return domOrder(a, b);
+  };
+  const topmostOf = (nodes) => nodes.reduce((top, n) => (top === null || compareScopes(n, top) < 0 ? n : top), null);
+"""
+
+INSPECT_JS = r"""
+(opts) => {
+  const MAX_ITEMS = 120;
+  const INCLUDE_OFFSCREEN = !!(opts && opts.includeOffscreen);
+""" + SCOPE_HELPERS_JS + r"""
   const interactiveSelectors = [
     'button',
     'a[href]',
@@ -68,24 +164,6 @@ INSPECT_JS = r"""
     '[tabindex]',
     '[contenteditable="true"]',
   ];
-
-  const cssEscape = (value) => {
-    if (globalThis.CSS && CSS.escape) return CSS.escape(value);
-    return String(value).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-  };
-
-  const isVisible = (el) => {
-    if (!el || !(el instanceof Element)) return false;
-    const style = getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return false;
-    if (!INCLUDE_OFFSCREEN) {
-      if (rect.bottom <= 0 || rect.right <= 0) return false;
-      if (rect.top >= window.innerHeight || rect.left >= window.innerWidth) return false;
-    }
-    return true;
-  };
 
   const isEnabled = (el) => !el.matches(':disabled,[disabled],[aria-disabled="true"]');
 
@@ -157,26 +235,6 @@ INSPECT_JS = r"""
     return fallback.length > 80 ? fallback.slice(0, 77) + '...' : fallback;
   };
 
-  const cssPath = (el) => {
-    if (el.id) return `#${cssEscape(el.id)}`;
-    const segments = [];
-    let node = el;
-    while (node && node.nodeType === 1 && node !== document.body) {
-      const tag = node.tagName.toLowerCase();
-      const parent = node.parentElement;
-      if (!parent) {
-        segments.unshift(tag);
-        break;
-      }
-      const siblings = Array.from(parent.children).filter((child) => child.tagName === node.tagName);
-      const index = siblings.indexOf(node) + 1;
-      segments.unshift(`${tag}:nth-of-type(${index})`);
-      node = parent;
-    }
-    segments.unshift('body');
-    return segments.join(' > ');
-  };
-
   const scopeName = (el, index) => {
     const role = implicitRole(el) || el.getAttribute('role') || 'group';
     const name = accessibleName(el);
@@ -185,7 +243,8 @@ INSPECT_JS = r"""
   };
 
   const scopeNodes = Array.from(document.querySelectorAll(scopeSelectors.join(',')))
-    .filter(isVisible)
+    .filter((el) => isVisible(el, INCLUDE_OFFSCREEN))
+    .sort(compareScopes)
     .map((el, index) => {
       const rect = el.getBoundingClientRect();
       return {
@@ -194,24 +253,24 @@ INSPECT_JS = r"""
         selector: cssPath(el),
         role: implicitRole(el) || el.getAttribute('role') || 'scope',
         rect: {top: rect.top, left: rect.left, width: rect.width, height: rect.height},
-        zIndex: parseInt(getComputedStyle(el).zIndex || '0', 10) || 0,
+        zIndex: zIndexOf(el),
         el,
       };
-    })
-    .sort((a, b) => (b.zIndex - a.zIndex) || (b.rect.width * b.rect.height - a.rect.width * a.rect.height));
+    });
 
-  const ownerScope = (el) => {
-    for (const scope of scopeNodes) {
-      if (scope.el === el) continue;
-      if (scope.el.contains(el)) return scope;
+  const ancestorScopes = (el) => scopeNodes.filter((scope) => scope.el !== el && scope.el.contains(el));
+  const ownerScope = (ancestors) => {
+    let owner = null;
+    for (const scope of ancestors) {
+      if (owner === null || owner.el.contains(scope.el)) owner = scope;
     }
-    return null;
+    return owner;
   };
 
   const uniqueNodes = [];
   const seen = new Set();
   Array.from(document.querySelectorAll(interactiveSelectors.join(','))).forEach((el) => {
-    if (!(el instanceof Element) || seen.has(el) || !isVisible(el)) return;
+    if (!(el instanceof Element) || seen.has(el) || !isVisible(el, INCLUDE_OFFSCREEN)) return;
     const role = implicitRole(el);
     if (!role && !el.hasAttribute('tabindex') && el.getAttribute('contenteditable') !== 'true') return;
     seen.add(el);
@@ -222,7 +281,8 @@ INSPECT_JS = r"""
 
   const items = uniqueNodes.slice(0, MAX_ITEMS).map((el) => {
     const rect = el.getBoundingClientRect();
-    const scope = ownerScope(el);
+    const ancestors = ancestorScopes(el);
+    const scope = ownerScope(ancestors);
     const role = implicitRole(el) || el.getAttribute('role') || 'generic';
     const name = accessibleName(el);
     const text = textOf(el);
@@ -231,6 +291,7 @@ INSPECT_JS = r"""
     return {
       selector: cssPath(el),
       scopeId: scope ? scope.id : 'page',
+      ancestorScopeIds: ancestors.map((s) => s.id).concat(['page']),
       scopeLabel: scope ? scope.label : 'page',
       role,
       name,
@@ -264,63 +325,13 @@ INSPECT_JS = r"""
 }
 """
 
-FOCUSED_JS = r"""
-() => {
-  const el = document.activeElement;
-  if (!el || !(el instanceof Element)) return null;
-  const role = el.getAttribute('role') || el.tagName.toLowerCase();
-  const name = el.getAttribute('aria-label') || el.getAttribute('name') || el.textContent || '';
-  return { role, name: name.trim().slice(0, 80) };
-}
-"""
-
 SIGNATURE_JS = r"""
 (opts) => {
-  const baseScopeSelectors = [
-    '[role="dialog"]',
-    '[role="listbox"]',
-    '[role="menu"]',
-    '[role="grid"]',
-    '[role="tree"]',
-  ];
-  const extraOverlay = (opts && Array.isArray(opts.overlaySelectors)) ? opts.overlaySelectors : [];
-  const scopeSelectors = baseScopeSelectors.concat(extraOverlay);
-  const isVisible = (el) => {
-    const style = getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
-  const cssEscape = (value) => {
-    if (globalThis.CSS && CSS.escape) return CSS.escape(value);
-    return String(value).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-  };
-  const cssPath = (el) => {
-    if (!el || el.nodeType !== 1) return null;
-    if (el.id) return `#${cssEscape(el.id)}`;
-    const segments = [];
-    let node = el;
-    while (node && node.nodeType === 1 && node !== document.body) {
-      const tag = node.tagName.toLowerCase();
-      const parent = node.parentElement;
-      if (!parent) { segments.unshift(tag); break; }
-      const siblings = Array.from(parent.children).filter((c) => c.tagName === node.tagName);
-      const index = siblings.indexOf(node) + 1;
-      segments.unshift(`${tag}:nth-of-type(${index})`);
-      node = parent;
-    }
-    segments.unshift('body');
-    return segments.join(' > ');
-  };
-  const scopeNodes = Array.from(document.querySelectorAll(scopeSelectors.join(','))).filter(isVisible);
+""" + SCOPE_HELPERS_JS + r"""
+  const scopeNodes = Array.from(document.querySelectorAll(scopeSelectors.join(','))).filter((el) => isVisible(el));
   let topScopeLabel = 'page';
-  if (scopeNodes.length) {
-    let topMost = scopeNodes[0];
-    let topZ = parseInt(getComputedStyle(topMost).zIndex || '0', 10) || 0;
-    for (const candidate of scopeNodes) {
-      const z = parseInt(getComputedStyle(candidate).zIndex || '0', 10) || 0;
-      if (z > topZ) { topMost = candidate; topZ = z; }
-    }
+  const topMost = topmostOf(scopeNodes);
+  if (topMost) {
     const role = topMost.getAttribute('role') || topMost.tagName.toLowerCase();
     const name = topMost.getAttribute('aria-label') || (topMost.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60);
     topScopeLabel = name ? `${role}: ${name}` : role;
@@ -352,50 +363,9 @@ ELEMENT_STATE_JS = r"""
 
 TOP_SCOPE_JS = r"""
 (opts) => {
-  const baseScopeSelectors = [
-    '[role="dialog"]',
-    '[role="listbox"]',
-    '[role="menu"]',
-    '[role="grid"]',
-    '[role="tree"]',
-  ];
-  const extraOverlay = (opts && Array.isArray(opts.overlaySelectors)) ? opts.overlaySelectors : [];
-  const scopeSelectors = baseScopeSelectors.concat(extraOverlay);
-  const isVisible = (el) => {
-    const style = getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
-  const cssEscape = (value) => {
-    if (globalThis.CSS && CSS.escape) return CSS.escape(value);
-    return String(value).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-  };
-  const cssPath = (el) => {
-    if (el.id) return `#${cssEscape(el.id)}`;
-    const segments = [];
-    let node = el;
-    while (node && node.nodeType === 1 && node !== document.body) {
-      const tag = node.tagName.toLowerCase();
-      const parent = node.parentElement;
-      if (!parent) { segments.unshift(tag); break; }
-      const siblings = Array.from(parent.children).filter((c) => c.tagName === node.tagName);
-      const index = siblings.indexOf(node) + 1;
-      segments.unshift(`${tag}:nth-of-type(${index})`);
-      node = parent;
-    }
-    segments.unshift('body');
-    return segments.join(' > ');
-  };
-  const nodes = Array.from(document.querySelectorAll(scopeSelectors.join(','))).filter(isVisible);
-  if (!nodes.length) return null;
-  let top = nodes[0];
-  let topZ = parseInt(getComputedStyle(top).zIndex || '0', 10) || 0;
-  for (const n of nodes) {
-    const z = parseInt(getComputedStyle(n).zIndex || '0', 10) || 0;
-    if (z > topZ) { top = n; topZ = z; }
-  }
-  return cssPath(top);
+""" + SCOPE_HELPERS_JS + r"""
+  const top = topmostOf(Array.from(document.querySelectorAll(scopeSelectors.join(','))).filter((el) => isVisible(el)));
+  return top ? cssPath(top) : null;
 }
 """
 
@@ -418,28 +388,39 @@ TARGET_KIND_JS = r"""
 
 PICKER_VIEW_JS = r"""
 (opts) => {
+""" + SCOPE_HELPERS_JS + r"""
   const baseRoots = ['[role="dialog"]'];
   const extraRoots = (opts && Array.isArray(opts.dayPickerRootSelectors)) ? opts.dayPickerRootSelectors : [];
   const yearViews = (opts && Array.isArray(opts.yearViewSelectors)) ? opts.yearViewSelectors : [];
   const monthViews = (opts && Array.isArray(opts.monthViewSelectors)) ? opts.monthViewSelectors : [];
   const rootSelector = baseRoots.concat(extraRoots).join(',');
-  const popover = rootSelector ? document.querySelector(rootSelector) : null;
+  let popover = topmostOf(Array.from(document.querySelectorAll(rootSelector)).filter((el) => isVisible(el)));
   if (!popover) return { ok: false, reason: 'no-popover' };
-  const grid = popover.querySelector('[role="grid"]');
+  const visibleGrid = (el) => Array.from(el.querySelectorAll('[role="grid"]')).find((g) => isVisible(g)) || null;
+  const innerWithGrid = Array.from(popover.querySelectorAll(rootSelector))
+    .filter((el) => isVisible(el) && visibleGrid(el))
+    .reduce((best, el) => {
+      if (!best || best.contains(el)) return el;
+      if (el.contains(best)) return best;
+      return compareScopes(el, best) < 0 ? el : best;
+    }, null);
+  if (innerWithGrid) popover = innerWithGrid;
+  const selector = cssPath(popover);
+  const grid = visibleGrid(popover);
   if (grid) {
     const cells = Array.from(grid.querySelectorAll('[role="gridcell"]'));
-    if (!cells.length) return { ok: false, view: 'unknown', reason: 'empty-grid' };
+    if (!cells.length) return { selector, ok: false, view: 'unknown', reason: 'empty-grid' };
     const firstTop = Math.round(cells[0].getBoundingClientRect().top);
     const firstRow = cells.filter((c) => Math.abs(Math.round(c.getBoundingClientRect().top) - firstTop) < 3);
-    return { ok: firstRow.length === 7, view: firstRow.length === 7 ? 'day' : 'unknown', cells: cells.length, columns: firstRow.length };
+    return { selector, ok: firstRow.length === 7, view: firstRow.length === 7 ? 'day' : 'unknown', cells: cells.length, columns: firstRow.length };
   }
   if (yearViews.length && popover.querySelector(yearViews.join(','))) {
-    return { ok: false, view: 'year', reason: 'year-only-picker' };
+    return { selector, ok: false, view: 'year', reason: 'year-only-picker' };
   }
   if (monthViews.length && popover.querySelector(monthViews.join(','))) {
-    return { ok: false, view: 'month', reason: 'month-only-picker' };
+    return { selector, ok: false, view: 'month', reason: 'month-only-picker' };
   }
-  return { ok: false, view: 'unknown', reason: 'no-grid' };
+  return { selector, ok: false, view: 'unknown', reason: 'no-grid' };
 }
 """
 
@@ -542,11 +523,14 @@ class BrowseDaemon:
         self._owns_attachment = attached_browser is None
         self.pages: dict[int, ManagedPage] = {}
         self.selected_page_id: str | None = None
+        self._selection_is_explicit = False
+        self._next_page_number = 1
         self.target_registry: dict[tuple[str, str], LocatorRecipe] = {}
         self.routes: dict[str, RouteRecord] = {}
         self.last_activity = time.time()
         self.pid = os.getpid()
         self.should_stop = False
+        self.watch_browser = False
 
     def start(self) -> None:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
@@ -577,7 +561,8 @@ class BrowseDaemon:
                 key = id(page)
                 seen.add(key)
                 if key not in self.pages:
-                    managed = ManagedPage(page_id=f"page-{len(self.pages) + 1}", page=page)
+                    managed = ManagedPage(page_id=f"page-{self._next_page_number}", page=page)
+                    self._next_page_number += 1
                     self.pages[key] = managed
                     self._attach_page_listeners(managed)
         for key in list(self.pages.keys()):
@@ -590,6 +575,7 @@ class BrowseDaemon:
                 }
                 if self.selected_page_id == managed.page_id:
                     self.selected_page_id = None
+                    self._selection_is_explicit = False
         if auto_select and flattened:
             self.selected_page_id = self.pages[id(flattened[-1])].page_id
         elif self.selected_page_id is None and flattened:
@@ -715,8 +701,15 @@ class BrowseDaemon:
         for base in bases:
             try:
                 if recipe.role and recipe.name:
-                    locator = base.get_by_role(recipe.role, name=recipe.name)
+                    locator = base.get_by_role(recipe.role, name=recipe.name, exact=True)
                     count = locator.count()
+                    if not count:
+                        whole_name = re.compile(rf"^\s*{re.escape(recipe.name)}\s*$", re.IGNORECASE)
+                        locator = base.get_by_role(recipe.role, name=whole_name)
+                        count = locator.count()
+                    if not count:
+                        locator = base.get_by_role(recipe.role, name=recipe.name)
+                        count = locator.count()
                     if count:
                         semantic_matches.append((locator, count))
                         if count >= recipe.index:
@@ -764,8 +757,12 @@ class BrowseDaemon:
         before = locator.evaluate(ELEMENT_STATE_JS)
         return before, second_box
 
-    def _after_state(self, locator) -> dict[str, Any]:
-        return locator.evaluate(ELEMENT_STATE_JS)
+    def _after_state(self, locator) -> dict[str, Any] | None:
+        # The action may have navigated or removed the element; that is not a failure.
+        try:
+            return locator.evaluate(ELEMENT_STATE_JS, timeout=AFTER_STATE_TIMEOUT_MS)
+        except Exception:
+            return None
 
     def _bump_after_action(self, managed: ManagedPage) -> None:
         managed.state_version += 1
@@ -774,7 +771,7 @@ class BrowseDaemon:
     def handle(self, command: str, params: dict[str, Any]) -> dict[str, Any]:
         self.last_activity = time.time()
         if command == "status":
-            self.refresh_pages(auto_select=True)
+            self.refresh_pages(auto_select=not self._selection_is_explicit)
             managed = None
             if self.selected_page_id is not None:
                 try:
@@ -815,6 +812,7 @@ class BrowseDaemon:
             for managed in self.pages.values():
                 if managed.page_id == page_id:
                     self.selected_page_id = page_id
+                    self._selection_is_explicit = True
                     managed.state_version += 1
                     managed.last_signature = self._signature_for_page(managed)
                     return self._make_response(command, managed, payload={"selected": page_id})
@@ -838,8 +836,12 @@ class BrowseDaemon:
                 groups[scope["id"]] = {"scope_id": scope["id"], "label": scope["label"], "items": []}
             for item in snapshot.get("items", []):
                 scope_id = item.get("scopeId") or "page"
-                key = (scope_id, item.get("role") or "", item.get("name") or item.get("text") or item.get("selector"))
-                scope_counts[key] = scope_counts.get(key, 0) + 1
+                role_key = item.get("role") or ""
+                name_key = item.get("name") or item.get("text") or item.get("selector")
+                for ancestor_id in item.get("ancestorScopeIds") or [scope_id]:
+                    ancestor_key = (ancestor_id, role_key, name_key)
+                    scope_counts[ancestor_key] = scope_counts.get(ancestor_key, 0) + 1
+                key = (scope_id, role_key, name_key)
                 target_id = uuid.uuid4().hex[:10]
                 scope_label = item.get("scopeLabel") or groups.get(scope_id, {"label": "page"})["label"]
                 scope_selector = None
@@ -860,6 +862,7 @@ class BrowseDaemon:
                 )
                 self.target_registry[(managed.page_id, target_id)] = recipe
                 item_payload = dict(item)
+                item_payload.pop("ancestorScopeIds", None)
                 item_payload["target_id"] = target_id
                 groups.setdefault(scope_id, {"scope_id": scope_id, "label": scope_label, "items": []})["items"].append(item_payload)
             ordered_groups = []
@@ -990,6 +993,9 @@ class BrowseDaemon:
             self._append_console_entry(managed, {"type": "route", "message": message})
 
     def pump_events(self) -> None:
+        if self.watch_browser and self.browser is not None and not self.browser.contexts:
+            self.should_stop = True
+            return
         try:
             self.refresh_pages()
         except Exception:
@@ -997,6 +1003,16 @@ class BrowseDaemon:
         for managed in list(self.pages.values()):
             try:
                 managed.page.wait_for_timeout(1)
+                break
+            except Exception:
+                continue
+        if self.watch_browser and self.browser is not None and not self.browser.contexts:
+            self.should_stop = True
+        # No usable tab: any round trip to the driver still dispatches events,
+        # including the context "close" event the supervisor waits for.
+        for context in list(self.browser.contexts):
+            try:
+                context.cookies("http://browse.invalid/")
                 return
             except Exception:
                 continue
@@ -1047,7 +1063,10 @@ class BrowseDaemon:
         return self._make_response(command="screenshot", managed=managed, payload={"output": str(output)})
 
     def _cmd_console(self, managed: ManagedPage, params: dict[str, Any]) -> dict[str, Any]:
-        limit = int(params.get("limit") or 50)
+        raw_limit = params.get("limit")
+        limit = 50 if raw_limit is None else int(raw_limit)
+        if limit < 1:
+            raise DaemonProtocolError("invalid_limit", "--limit must be at least 1.")
         self._sync_state_version(managed)
         return self._make_response(command="console", managed=managed, payload={"entries": managed.console_log[-limit:]})
 
@@ -1264,16 +1283,18 @@ class BrowseDaemon:
 
             current_step = "pick-day"
             day_name = str(parsed.day)
-            day_locator = managed.page.get_by_role("gridcell", name=day_name, exact=True)
+            picker_selector = view_info.get("selector")
+            picker = managed.page.locator(picker_selector).first if picker_selector else managed.page
+            day_locator = picker.get_by_role("gridcell", name=day_name, exact=True)
             if day_locator.count() == 0:
-                day_locator = managed.page.get_by_role("button", name=day_name, exact=True)
+                day_locator = picker.get_by_role("button", name=day_name, exact=True)
             if day_locator.count() == 0:
                 raise DaemonProtocolError("date_day_not_found", f"Could not find day cell `{day_name}` in the day grid.")
             day_locator.first.click()
             steps.append({"step": "pick-day", "ok": True, "day": day_name})
 
             current_step = "confirm"
-            ok_button = managed.page.get_by_role("button", name="OK")
+            ok_button = picker.get_by_role("button", name=re.compile(r"^\s*ok\s*$", re.IGNORECASE))
             if ok_button.count():
                 ok_button.first.click()
                 steps.append({"step": "confirm", "ok": True})
@@ -1328,28 +1349,48 @@ class BrowseDaemon:
         if not actual:
             return {"step": "verify", "ok": None, "reason": "no-readable-value"}
 
-        year_str = str(parsed.year)
-        if iso_date in actual or actual in iso_date:
-            return {"step": "verify", "ok": True, "actual": actual}
-        normalized = actual.replace("/", "-").replace(".", "-")
-        if year_str in normalized and f"{parsed.month:02d}" in normalized and f"{parsed.day:02d}" in normalized:
+        candidates = _parse_date_candidates(actual)
+        if not candidates:
+            return {"step": "verify", "ok": None, "reason": "unparseable-value", "actual": actual}
+        if parsed in candidates:
             return {"step": "verify", "ok": True, "actual": actual}
         return {"step": "verify", "ok": False, "expected": iso_date, "actual": actual}
 
     def _cmd_submit(self, managed: ManagedPage, params: dict[str, Any]) -> dict[str, Any]:
-        names = ["save", "submit", "ok", "apply", "done", "update"]
-        candidates = []
-        for name in names:
-            locator = managed.page.get_by_role("button", name=name, exact=False)
-            if locator.count():
-                candidates.append(locator.first)
-        if not candidates:
+        page = managed.page
+        try:
+            scope_selector = page.evaluate(TOP_SCOPE_JS, self._framework_opts())
+        except Exception:
+            scope_selector = None
+        patterns = [re.compile(rf"^\s*{re.escape(name)}\s*$", re.IGNORECASE) for name in SUBMIT_BUTTON_NAMES]
+        patterns += [re.compile(rf"^\W*{re.escape(name)}\b", re.IGNORECASE) for name in SUBMIT_BUTTON_NAMES]
+        bases = [page.locator(scope_selector).first, page] if scope_selector else [page]
+        locator = None
+        for base in bases:
+            for pattern in patterns:
+                match = base.get_by_role("button", name=pattern)
+                if match.count():
+                    locator = match.first
+                    break
+            if locator is not None:
+                break
+        if locator is None:
             raise DaemonProtocolError("submit_not_found", "Could not find a primary submit/save button in the current scope.")
-        locator = candidates[0]
         before, _box = self._ensure_actionable(locator)
         locator.click()
         self._bump_after_action(managed)
         return self._make_response(command="submit", managed=managed, payload={"before": before})
+
+
+def _parse_date_candidates(value: str) -> set[date]:
+    text = value.strip()
+    found: set[date] = set()
+    for fmt in DATE_VALUE_FORMATS:
+        try:
+            found.add(datetime.strptime(text, fmt).date())
+        except ValueError:
+            continue
+    return found
 
 
 class BrowseDaemonServer:
@@ -1366,12 +1407,13 @@ class BrowseDaemonServer:
                 if time.time() - self.daemon.last_activity > self.daemon.idle_timeout_seconds:
                     break
                 # Playwright's sync API only dispatches route callbacks while a
-                # Playwright call is running, so poll it while routes exist.
+                # Playwright call is running, so poll it while routes exist, and
+                # once a second when watching for the browser to close.
                 server.settimeout(ROUTE_PUMP_INTERVAL_SECONDS if self.daemon.routes else 1.0)
                 try:
                     conn, _addr = server.accept()
                 except socket.timeout:
-                    if self.daemon.routes:
+                    if self.daemon.routes or self.daemon.watch_browser:
                         self.daemon.pump_events()
                     continue
                 with conn:
@@ -1384,7 +1426,11 @@ class BrowseDaemonServer:
                         response = DaemonResponse(ok=False, command=request.get("command", "unknown"), error=exc.to_payload()).to_dict()
                     except Exception as exc:  # pragma: no cover - defensive runtime path
                         response = DaemonResponse(ok=False, command=request.get("command", "unknown"), error={"code": "internal_error", "message": str(exc)}).to_dict()
-                    conn.sendall((json.dumps(json_safe(response)) + "\n").encode("utf-8"))
+                    try:
+                        conn.sendall((json.dumps(json_safe(response)) + "\n").encode("utf-8"))
+                    except OSError:
+                        # The client gave up (for example BROWSE_TIMEOUT); keep serving.
+                        pass
         finally:
             server.close()
             self.daemon.close()
@@ -1425,12 +1471,17 @@ def launch_daemon_process(port: int, idle_timeout_seconds: int = DEFAULT_IDLE_TI
     )
 
 
-def wait_for_daemon(port: int, timeout_seconds: float = 5.0) -> None:
+def wait_for_daemon(port: int, timeout_seconds: float = 5.0, process: subprocess.Popen[Any] | None = None) -> None:
     from browse.protocol import send_request
 
     deadline = time.time() + timeout_seconds
     last_error: Exception | None = None
     while time.time() < deadline:
+        if process is not None and process.poll() is not None:
+            raise BrowseError(
+                f"The browse daemon exited with code {process.returncode} before it was ready on port {port}. "
+                "Start the browser with `browse chrome --background`."
+            )
         try:
             send_request(port, "status", {})
             return
@@ -1441,13 +1492,15 @@ def wait_for_daemon(port: int, timeout_seconds: float = 5.0) -> None:
 
 
 def ensure_daemon_running(port: int, idle_timeout_seconds: int = DEFAULT_IDLE_TIMEOUT_SECONDS) -> dict[str, Any]:
-    from browse.protocol import send_request
+    from browse.protocol import DaemonNotRunningError, send_request
 
     try:
         return send_request(port, "status", {})
-    except BrowseError:
+    except DaemonNotRunningError:
+        # Only a missing or refusing socket means no daemon. A timeout means a
+        # live daemon is busy, and replacing it would disconnect the browser.
         process = launch_daemon_process(port, idle_timeout_seconds=idle_timeout_seconds)
-        wait_for_daemon(port)
+        wait_for_daemon(port, process=process)
         response = send_request(port, "status", {})
         response.setdefault("started_pid", process.pid)
         return response
