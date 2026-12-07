@@ -1,13 +1,11 @@
 # browse
 
-`browse` is a Playwright-backed CLI for real-browser UI verification. It attaches to a visible Chrome/Chromium session over CDP, keeps auth in a dedicated persistent profile, and now supports daemon-backed inspect/act loops for complex forms.
+`browse` is a Playwright-backed CLI for real-browser UI verification. `browse chrome` starts one process that opens a visible Chrome window with a dedicated profile and serves a daemon socket. The CLI sends short JSON commands to that daemon so an agent can inspect and act on the page in small steps.
 
-Version `0.2.0` centers on:
-- Python 3.11+
-- Playwright as the automation library
-- your installed Chrome/Chromium binary as the browser engine
-- a dedicated `browse` profile for auth/session continuity
-- a long-lived session daemon with JSON-first action commands
+- Python 3.11+, Playwright as the automation library
+- Chrome is controlled over a pipe, not a debugging port, so only `browse` can drive it
+- a dedicated profile at `~/.browse/chrome-profile` keeps sign-in between restarts
+- JSON output from every daemon-backed command
 - explicit-use Claude/Codex/Antigravity skills
 
 ## Install
@@ -30,33 +28,25 @@ browse init
 
 `browse init`:
 - verifies Playwright importability
-- verifies a system Chrome/Chromium binary is discoverable
+- installs Playwright's Chromium (idempotent)
 - installs bundled Claude/Codex/Antigravity skills
 - runs first-time interactive config if needed
 
-By default, `browse` does **not** install Playwright's bundled Chromium. If you do not have Chrome/Chromium installed in a standard location, use the explicit fallback:
-
-```bash
-browse install --bundled-chromium
-```
+On recent macOS, Playwright's bundled Chromium is unsigned and can be killed at launch. Set `BROWSE_CHROME_CHANNEL=chrome` to use your installed Google Chrome instead. When Playwright is upgraded (for example after `mise-en-place upgrade browse`), run `browse install` again so the matching browser build is present.
 
 ## Recommended workflow
 
-1. Launch the dedicated browser session:
+1. Start the browser and daemon in the background:
 
 ```bash
-browse chrome
+browse session status || BROWSE_CHROME_CHANNEL=chrome browse chrome --background
 ```
 
-2. Sign in there if your app requires authentication.
+   `--background` returns when the daemon answers, or fails with the path of the supervisor log. Do not start a second copy: one profile can only be open once.
 
-3. Start or reuse the daemon session:
+2. Sign in in the visible window if your app requires authentication.
 
-```bash
-browse session start
-```
-
-4. Drive the page in short observe/act loops:
+3. Drive the page in short observe/act loops:
 
 ```bash
 browse inspect
@@ -68,7 +58,7 @@ browse submit
 browse screenshot --output /tmp/final.png
 ```
 
-The new daemon-backed commands emit JSON by default so agents can parse them reliably.
+4. Stop with `browse session stop`. This closes Chrome and the supervisor.
 
 ## Commands
 
@@ -76,12 +66,18 @@ The new daemon-backed commands emit JSON by default so agents can parse them rel
 
 ```bash
 browse init
+browse install
 browse config
-browse chrome
-browse session start
+browse chrome --background
+browse chrome --status
+browse chrome --cleanup
 browse session status
 browse session stop
 ```
+
+- `browse chrome` without `--background` runs the supervisor in the foreground until you close the window or press Ctrl+C. The supervisor also exits when you close Chrome.
+- `browse chrome --status` prints profile diagnostics: cookie file size and time, and the Chrome processes using the profile.
+- `browse chrome --cleanup` stops Chrome processes that were started with this exact profile, and their helper processes. It does not touch other Chrome or Playwright browsers.
 
 Saved config lives at `~/.browse/config.json` and stores:
 - `base_url`
@@ -109,6 +105,8 @@ browse back
 browse screenshot --output /tmp/page.png
 ```
 
+`browse select-page` stays in effect for later commands until you select another tab or that tab closes. `browse console --limit` must be at least 1.
+
 ### Network routes
 
 `browse route` makes matching requests fail or return a fixed response in the attached browser. Routes apply to every tab in the context, stay active across reloads, and last until you clear them or the daemon stops. Each match is added to `browse console` with type `route`.
@@ -120,6 +118,12 @@ browse route list
 browse route clear <route_id>
 browse route clear
 ```
+
+- Without `--abort`, a match gets `--status` (default `500`), `--body` (default empty) and `--content-type` (default `application/json`).
+- `--abort` fails the request with `--abort-code` (default `failed`) and ignores status, body and content type.
+- `--times N` removes the route after N matches. N must be at least 1.
+- The glob matches the full URL, including the query string. `**/scorecard` does not match `/scorecard?x=1`; use `**/scorecard*` for that.
+- The route only affects requests made after it is added. Reload or repeat the action, then check that `hits` is above 0 in `browse route list`.
 
 ### Convenience wrappers
 
@@ -141,7 +145,11 @@ Daemon-backed commands return JSON with fields like:
 - `state_version`
 - command-specific payload
 
+When a response has `"ok": false`, the CLI exits with code 1, so `browse click t1 && browse inspect` stops at the failure.
+
 `browse inspect` returns grouped actionable nodes, each with a `target_id` plus semantic metadata such as role, accessible name, and state.
+
+When overlays share a z-index (for example a MUI popover over a MUI dialog, both at 1300), the later one in the DOM is treated as the active scope.
 
 Mutating commands accept `--if-version <n>` to guard against stale UI state:
 
@@ -154,10 +162,10 @@ If the human changes the page in the meantime, the daemon returns a structured s
 
 ## Complex widget support
 
-`browse` v0.2 includes a small composite layer for hostile UI widgets:
+`browse` includes a small composite layer for hostile UI widgets:
 - `choose` for combobox/autocomplete flows
-- `pick-date` for date fields and pickers
-- `submit` for primary dialog/page actions
+- `pick-date` for day-grid date pickers. It searches for the day and the OK button inside the open picker only, then reads the field back and compares the parsed date with the requested one.
+- `submit` for the primary button of the active dialog or page. It prefers an exact name such as `Save` or `OK` over a partial match.
 
 Composite failures are transparent: the JSON response includes the executed steps, the failure point, the active scope, and an inspect snapshot so the agent can recover with primitives.
 
@@ -183,28 +191,26 @@ The skills are explicit-use only. They are for direct browser verification reque
 
 ## Troubleshooting
 
-### Browser executable missing
+### `browse chrome --background` exits with code 1
 
-Install Google Chrome or Chromium in a standard macOS location such as `/Applications`, then rerun:
+Read the supervisor log it prints (`~/.browse/chrome-profile/supervisor.log`).
+- "Executable doesn't exist" means Playwright was upgraded without its browser. Run `browse install`.
+- A crash at launch on macOS usually means the bundled Chromium was blocked. Use `BROWSE_CHROME_CHANNEL=chrome`.
+- If another copy already holds the profile, run `browse session status`, or `browse chrome --cleanup` if it is stuck.
 
-```bash
-browse install
-```
-
-Or use the fallback:
-
-```bash
-browse install --bundled-chromium
-```
-
-### CDP connection refused
-
-If the daemon cannot connect, start the browser first:
+### No session is running
 
 ```bash
-browse chrome
-browse session start
+BROWSE_CHROME_CHANNEL=chrome browse chrome --background
 ```
+
+### A command times out
+
+The daemon may still be running the action. Set `BROWSE_TIMEOUT=120` or higher. A timeout does not restart the daemon or close Chrome.
+
+### New command not found after an upgrade
+
+A supervisor that was started before the upgrade still runs the old code. Run `browse session stop`, then start it again.
 
 ### Invalid or missing config
 
@@ -217,14 +223,5 @@ browse config
 Re-open the dedicated `browse` browser window and sign in again there:
 
 ```bash
-browse chrome
-```
-
-### Chrome restarted
-
-A daemon session does not survive Chrome restart. Start Chrome again, then restart the daemon session:
-
-```bash
-browse chrome
-browse session start
+BROWSE_CHROME_CHANNEL=chrome browse chrome --background
 ```
