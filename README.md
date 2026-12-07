@@ -165,7 +165,7 @@ If the human changes the page in the meantime, the daemon returns a structured s
 `browse` includes a small composite layer for hostile UI widgets:
 - `choose` for combobox/autocomplete flows
 - `pick-date` for day-grid date pickers. It searches for the day and the OK button inside the open picker only, then reads the field back and compares the parsed date with the requested one.
-- `submit` for the primary button of the active dialog or page. It prefers an exact name such as `Save` or `OK` over a partial match.
+- `submit` for the primary button of the active dialog or page. It prefers an exact name such as `Save` or `OK` over a partial match, and searches the whole page if the active scope has no such button.
 
 Composite failures are transparent: the JSON response includes the executed steps, the failure point, the active scope, and an inspect snapshot so the agent can recover with primitives.
 
