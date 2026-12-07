@@ -247,6 +247,19 @@ class CliParsingTest(unittest.TestCase):
         self.assertEqual(parsed["pid"], 1)
         self.assertEqual(stderr.getvalue(), "")
 
+    @mock.patch("browse.cli.send_request", return_value={"ok": False, "command": "click", "error": {"code": "stale_state"}})
+    @mock.patch("browse.cli.ensure_daemon_running", return_value={"ok": True, "command": "status", "pid": 1})
+    @mock.patch("browse.cli.load_config")
+    def test_main_returns_nonzero_when_daemon_reports_failure(self, mock_load_config, _ensure, _send):
+        mock_load_config.return_value = cli.BrowseConfig(
+            base_url="http://localhost:3000",
+            chrome_port=9222,
+            chrome_profile_dir=Path("/tmp/profile"),
+        )
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            exit_code = cli.main(["click", "t1"])
+        self.assertEqual(exit_code, 1)
+
     @mock.patch("browse.cli.cmd_open", side_effect=cli.BrowseError("Run `browse chrome` first."))
     def test_main_returns_nonzero_for_user_facing_errors(self, _mock_cmd_open):
         stdout = io.StringIO()

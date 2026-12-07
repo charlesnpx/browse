@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -117,47 +118,54 @@ def is_port_open(port: int, host: str = DEFAULT_CDP_HOST, timeout: float = 0.25)
 
 
 def find_chrome_pids_using_profile(profile_dir: Path) -> list[int]:
-    """Find all Chrome processes related to the browse profile, including helpers.
+    """Find Chrome processes started with this exact profile, plus their descendants.
 
-    The parent Chrome process carries `--user-data-dir=<path>` in its argv, but
-    its helper / GPU / crashpad child processes do not — they only show their
-    own argv. We match the parent by user-data-dir, then sweep for any process
-    whose binary path lives under the same Playwright Chromium install root
-    (e.g. `~/Library/Caches/ms-playwright/chromium-*/...`). That catches the
-    helpers without dragging in the user's daily Chrome.
+    Helper processes do not carry `--user-data-dir` in their argv, so they are
+    found by walking the process tree down from the matching parents.
     """
-    profile_str = str(profile_dir)
-    pids: set[int] = set()
+    rows = _list_processes()
+    pattern = profile_arg_pattern(profile_dir)
+    roots = {pid for pid, _ppid, args in rows if pattern.search(args)}
+    children: dict[int, list[int]] = {}
+    for pid, ppid, _args in rows:
+        children.setdefault(ppid, []).append(pid)
+    found: set[int] = set()
+    stack = list(roots)
+    while stack:
+        pid = stack.pop()
+        if pid in found:
+            continue
+        found.add(pid)
+        stack.extend(children.get(pid, []))
+    return sorted(found)
 
-    def _run_pgrep(pattern: str) -> list[int]:
+
+def profile_arg_pattern(profile_dir: Path) -> re.Pattern[str]:
+    return re.compile(r"--user-data-dir=" + re.escape(str(profile_dir)) + r"/?(?=\s|$)")
+
+
+def _list_processes() -> list[tuple[int, int, str]]:
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,args="],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        )
+    except Exception:
+        return []
+    rows: list[tuple[int, int, str]] = []
+    for line in (getattr(result, "stdout", "") or "").splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 2:
+            continue
         try:
-            result = subprocess.run(
-                ["pgrep", "-af", pattern],
-                check=False,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=2.0,
-            )
-        except Exception:
-            return []
-        stdout = getattr(result, "stdout", "") or ""
-        out: list[int] = []
-        for line in stdout.splitlines():
-            parts = line.strip().split(None, 1)
-            if not parts:
-                continue
-            try:
-                out.append(int(parts[0]))
-            except ValueError:
-                continue
-        return out
-
-    pids.update(_run_pgrep(f"user-data-dir={profile_str}"))
-    # Sweep for Playwright-managed Chromium processes (parent + helpers).
-    pids.update(_run_pgrep("ms-playwright/chromium-.*Google Chrome for Testing"))
-    pids.update(_run_pgrep("ms-playwright/chromium-.*chrome_crashpad_handler"))
-    return sorted(pids)
+            rows.append((int(parts[0]), int(parts[1]), parts[2] if len(parts) > 2 else ""))
+        except ValueError:
+            continue
+    return rows
 
 
 def profile_dir_status(profile_dir: Path) -> dict[str, object]:
@@ -372,6 +380,7 @@ def run_chrome_supervisor(config: BrowserLaunchConfig) -> None:
         attached_manager=handle,
         attached_browser=adapter,
     )
+    daemon.watch_browser = True
 
     closed_event = {"flag": False}
 

@@ -12,12 +12,25 @@ from browse.browser import (
     cleanup_browse_chrome_processes,
     connect_over_cdp,
     launch_persistent_context_handle,
+    find_chrome_pids_using_profile,
     resolve_browser_binary,
     verify_browser_runtime,
 )
 
 
 class BrowserHelpersTest(unittest.TestCase):
+    def test_profile_pid_search_matches_exact_profile_and_its_descendants(self):
+        rows = [
+            (10, 1, "Chrome --user-data-dir=/tmp/profile --foo"),
+            (11, 10, "Chrome Helper --type=renderer"),
+            (12, 11, "Chrome Helper (GPU)"),
+            (20, 1, "Chrome --user-data-dir=/tmp/profile-2"),
+            (21, 20, "Chrome Helper --type=renderer"),
+            (30, 1, "/Users/x/Library/Caches/ms-playwright/chromium-1/Google Chrome for Testing"),
+        ]
+        with mock.patch("browse.browser._list_processes", return_value=rows):
+            self.assertEqual(find_chrome_pids_using_profile(Path("/tmp/profile")), [10, 11, 12])
+
     def test_build_snapshot_paths_appends_log_suffix(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             artifacts = build_snapshot_paths(Path(tmpdir) / "page.png")

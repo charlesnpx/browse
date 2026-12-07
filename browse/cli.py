@@ -376,25 +376,24 @@ def _spawn_chrome_supervisor_detached(config: BrowserLaunchConfig) -> CommandRes
 
     log_path = config.profile_dir.expanduser() / "supervisor.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_file = open(log_path, "ab")
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "browse.cli",
-            "chrome",
-            "--port",
-            str(config.port),
-            "--profile-dir",
-            str(config.profile_dir),
-        ],
-        stdout=log_file,
-        stderr=log_file,
-        stdin=subprocess.DEVNULL,
-        start_new_session=True,
-        env=os.environ.copy(),
-    )
-    log_file.close()
+    with open(log_path, "ab") as log_file:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "browse.cli",
+                "chrome",
+                "--port",
+                str(config.port),
+                "--profile-dir",
+                str(config.profile_dir),
+            ],
+            stdout=log_file,
+            stderr=log_file,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            env=os.environ.copy(),
+        )
 
     deadline = time.time() + 30.0
     while time.time() < deadline:
@@ -589,6 +588,8 @@ def main(argv: list[str] | None = None) -> int:
         print(result.message)
     if result.error:
         print(result.error, file=sys.stderr)
+    if result.exit_code == 0 and isinstance(result.data, dict) and result.data.get("ok") is False:
+        return 1
     return result.exit_code
 
 

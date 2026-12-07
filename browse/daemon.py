@@ -3,13 +3,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,22 @@ from browse.protocol import DaemonResponse, json_safe, session_socket_path
 
 DEFAULT_IDLE_TIMEOUT_SECONDS = 900
 ROUTE_PUMP_INTERVAL_SECONDS = 0.05
+AFTER_STATE_TIMEOUT_MS = 1000
+DATE_VALUE_FORMATS = (
+    "%Y-%m-%d",
+    "%Y/%m/%d",
+    "%m/%d/%Y",
+    "%d/%m/%Y",
+    "%m-%d-%Y",
+    "%d-%m-%Y",
+    "%d.%m.%Y",
+    "%m/%d/%y",
+    "%b %d, %Y",
+    "%B %d, %Y",
+    "%d %b %Y",
+    "%d %B %Y",
+)
+SUBMIT_BUTTON_NAMES = ("save", "submit", "ok", "apply", "done", "update")
 ROUTE_ABORT_CODES = frozenset(
     {
         "aborted",
@@ -542,11 +559,14 @@ class BrowseDaemon:
         self._owns_attachment = attached_browser is None
         self.pages: dict[int, ManagedPage] = {}
         self.selected_page_id: str | None = None
+        self._selection_is_explicit = False
+        self._next_page_number = 1
         self.target_registry: dict[tuple[str, str], LocatorRecipe] = {}
         self.routes: dict[str, RouteRecord] = {}
         self.last_activity = time.time()
         self.pid = os.getpid()
         self.should_stop = False
+        self.watch_browser = False
 
     def start(self) -> None:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
@@ -577,7 +597,8 @@ class BrowseDaemon:
                 key = id(page)
                 seen.add(key)
                 if key not in self.pages:
-                    managed = ManagedPage(page_id=f"page-{len(self.pages) + 1}", page=page)
+                    managed = ManagedPage(page_id=f"page-{self._next_page_number}", page=page)
+                    self._next_page_number += 1
                     self.pages[key] = managed
                     self._attach_page_listeners(managed)
         for key in list(self.pages.keys()):
@@ -590,6 +611,7 @@ class BrowseDaemon:
                 }
                 if self.selected_page_id == managed.page_id:
                     self.selected_page_id = None
+                    self._selection_is_explicit = False
         if auto_select and flattened:
             self.selected_page_id = self.pages[id(flattened[-1])].page_id
         elif self.selected_page_id is None and flattened:
@@ -715,8 +737,11 @@ class BrowseDaemon:
         for base in bases:
             try:
                 if recipe.role and recipe.name:
-                    locator = base.get_by_role(recipe.role, name=recipe.name)
+                    locator = base.get_by_role(recipe.role, name=recipe.name, exact=True)
                     count = locator.count()
+                    if not count:
+                        locator = base.get_by_role(recipe.role, name=recipe.name)
+                        count = locator.count()
                     if count:
                         semantic_matches.append((locator, count))
                         if count >= recipe.index:
@@ -764,8 +789,12 @@ class BrowseDaemon:
         before = locator.evaluate(ELEMENT_STATE_JS)
         return before, second_box
 
-    def _after_state(self, locator) -> dict[str, Any]:
-        return locator.evaluate(ELEMENT_STATE_JS)
+    def _after_state(self, locator) -> dict[str, Any] | None:
+        # The action may have navigated or removed the element; that is not a failure.
+        try:
+            return locator.evaluate(ELEMENT_STATE_JS, timeout=AFTER_STATE_TIMEOUT_MS)
+        except Exception:
+            return None
 
     def _bump_after_action(self, managed: ManagedPage) -> None:
         managed.state_version += 1
@@ -774,7 +803,7 @@ class BrowseDaemon:
     def handle(self, command: str, params: dict[str, Any]) -> dict[str, Any]:
         self.last_activity = time.time()
         if command == "status":
-            self.refresh_pages(auto_select=True)
+            self.refresh_pages(auto_select=not self._selection_is_explicit)
             managed = None
             if self.selected_page_id is not None:
                 try:
@@ -815,6 +844,7 @@ class BrowseDaemon:
             for managed in self.pages.values():
                 if managed.page_id == page_id:
                     self.selected_page_id = page_id
+                    self._selection_is_explicit = True
                     managed.state_version += 1
                     managed.last_signature = self._signature_for_page(managed)
                     return self._make_response(command, managed, payload={"selected": page_id})
@@ -990,6 +1020,9 @@ class BrowseDaemon:
             self._append_console_entry(managed, {"type": "route", "message": message})
 
     def pump_events(self) -> None:
+        if self.watch_browser and self.browser is not None and not self.browser.contexts:
+            self.should_stop = True
+            return
         try:
             self.refresh_pages()
         except Exception:
@@ -997,6 +1030,14 @@ class BrowseDaemon:
         for managed in list(self.pages.values()):
             try:
                 managed.page.wait_for_timeout(1)
+                return
+            except Exception:
+                continue
+        # No usable tab: any round trip to the driver still dispatches events,
+        # including the context "close" event the supervisor waits for.
+        for context in list(self.browser.contexts):
+            try:
+                context.cookies("http://browse.invalid/")
                 return
             except Exception:
                 continue
@@ -1048,6 +1089,8 @@ class BrowseDaemon:
 
     def _cmd_console(self, managed: ManagedPage, params: dict[str, Any]) -> dict[str, Any]:
         limit = int(params.get("limit") or 50)
+        if limit < 1:
+            raise DaemonProtocolError("invalid_limit", "--limit must be at least 1.")
         self._sync_state_version(managed)
         return self._make_response(command="console", managed=managed, payload={"entries": managed.console_log[-limit:]})
 
@@ -1328,28 +1371,45 @@ class BrowseDaemon:
         if not actual:
             return {"step": "verify", "ok": None, "reason": "no-readable-value"}
 
-        year_str = str(parsed.year)
-        if iso_date in actual or actual in iso_date:
-            return {"step": "verify", "ok": True, "actual": actual}
-        normalized = actual.replace("/", "-").replace(".", "-")
-        if year_str in normalized and f"{parsed.month:02d}" in normalized and f"{parsed.day:02d}" in normalized:
+        candidates = _parse_date_candidates(actual)
+        if not candidates:
+            return {"step": "verify", "ok": None, "reason": "unparseable-value", "actual": actual}
+        if parsed in candidates:
             return {"step": "verify", "ok": True, "actual": actual}
         return {"step": "verify", "ok": False, "expected": iso_date, "actual": actual}
 
     def _cmd_submit(self, managed: ManagedPage, params: dict[str, Any]) -> dict[str, Any]:
-        names = ["save", "submit", "ok", "apply", "done", "update"]
-        candidates = []
-        for name in names:
-            locator = managed.page.get_by_role("button", name=name, exact=False)
-            if locator.count():
-                candidates.append(locator.first)
-        if not candidates:
+        page = managed.page
+        try:
+            scope_selector = page.evaluate(TOP_SCOPE_JS, self._framework_opts())
+        except Exception:
+            scope_selector = None
+        base = page.locator(scope_selector).first if scope_selector else page
+        locator = None
+        patterns = [re.compile(rf"^\s*{re.escape(name)}\s*$", re.IGNORECASE) for name in SUBMIT_BUTTON_NAMES]
+        patterns += [re.compile(rf"^\W*{re.escape(name)}\b", re.IGNORECASE) for name in SUBMIT_BUTTON_NAMES]
+        for pattern in patterns:
+            match = base.get_by_role("button", name=pattern)
+            if match.count():
+                locator = match.first
+                break
+        if locator is None:
             raise DaemonProtocolError("submit_not_found", "Could not find a primary submit/save button in the current scope.")
-        locator = candidates[0]
         before, _box = self._ensure_actionable(locator)
         locator.click()
         self._bump_after_action(managed)
         return self._make_response(command="submit", managed=managed, payload={"before": before})
+
+
+def _parse_date_candidates(value: str) -> set[date]:
+    text = value.strip()
+    found: set[date] = set()
+    for fmt in DATE_VALUE_FORMATS:
+        try:
+            found.add(datetime.strptime(text, fmt).date())
+        except ValueError:
+            continue
+    return found
 
 
 class BrowseDaemonServer:
@@ -1366,12 +1426,13 @@ class BrowseDaemonServer:
                 if time.time() - self.daemon.last_activity > self.daemon.idle_timeout_seconds:
                     break
                 # Playwright's sync API only dispatches route callbacks while a
-                # Playwright call is running, so poll it while routes exist.
+                # Playwright call is running, so poll it while routes exist, and
+                # once a second when watching for the browser to close.
                 server.settimeout(ROUTE_PUMP_INTERVAL_SECONDS if self.daemon.routes else 1.0)
                 try:
                     conn, _addr = server.accept()
                 except socket.timeout:
-                    if self.daemon.routes:
+                    if self.daemon.routes or self.daemon.watch_browser:
                         self.daemon.pump_events()
                     continue
                 with conn:
@@ -1384,7 +1445,11 @@ class BrowseDaemonServer:
                         response = DaemonResponse(ok=False, command=request.get("command", "unknown"), error=exc.to_payload()).to_dict()
                     except Exception as exc:  # pragma: no cover - defensive runtime path
                         response = DaemonResponse(ok=False, command=request.get("command", "unknown"), error={"code": "internal_error", "message": str(exc)}).to_dict()
-                    conn.sendall((json.dumps(json_safe(response)) + "\n").encode("utf-8"))
+                    try:
+                        conn.sendall((json.dumps(json_safe(response)) + "\n").encode("utf-8"))
+                    except OSError:
+                        # The client gave up (for example BROWSE_TIMEOUT); keep serving.
+                        pass
         finally:
             server.close()
             self.daemon.close()
@@ -1425,12 +1490,17 @@ def launch_daemon_process(port: int, idle_timeout_seconds: int = DEFAULT_IDLE_TI
     )
 
 
-def wait_for_daemon(port: int, timeout_seconds: float = 5.0) -> None:
+def wait_for_daemon(port: int, timeout_seconds: float = 5.0, process: subprocess.Popen[Any] | None = None) -> None:
     from browse.protocol import send_request
 
     deadline = time.time() + timeout_seconds
     last_error: Exception | None = None
     while time.time() < deadline:
+        if process is not None and process.poll() is not None:
+            raise BrowseError(
+                f"The browse daemon exited with code {process.returncode} before it was ready on port {port}. "
+                "Start the browser with `browse chrome --background`."
+            )
         try:
             send_request(port, "status", {})
             return
@@ -1441,13 +1511,15 @@ def wait_for_daemon(port: int, timeout_seconds: float = 5.0) -> None:
 
 
 def ensure_daemon_running(port: int, idle_timeout_seconds: int = DEFAULT_IDLE_TIMEOUT_SECONDS) -> dict[str, Any]:
-    from browse.protocol import send_request
+    from browse.protocol import DaemonNotRunningError, send_request
 
     try:
         return send_request(port, "status", {})
-    except BrowseError:
+    except DaemonNotRunningError:
+        # Only a missing or refusing socket means no daemon. A timeout means a
+        # live daemon is busy, and replacing it would disconnect the browser.
         process = launch_daemon_process(port, idle_timeout_seconds=idle_timeout_seconds)
-        wait_for_daemon(port)
+        wait_for_daemon(port, process=process)
         response = send_request(port, "status", {})
         response.setdefault("started_pid", process.pid)
         return response

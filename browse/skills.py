@@ -70,7 +70,7 @@ def _home_for_install(install_root: str | None) -> Path:
 def _target_specs(target: Target = "all", install_root: str | None = None) -> dict[str, list[tuple[Path, Path]]]:
     bundle = bundle_dir()
     home = _home_for_install(install_root)
-    codex_home = home / ".codex" if install_root else Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+    codex_home = home / ".codex" if install_root else Path(os.environ.get("CODEX_HOME") or str(Path.home() / ".codex"))
     specs = {
         "claude": [(bundle / "SKILL.md", home / ".claude" / "skills" / "browse" / "SKILL.md")],
         "codex": [(bundle / "codex", codex_home / "skills" / "browse")],
