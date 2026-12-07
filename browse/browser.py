@@ -519,7 +519,7 @@ def run_snapshot(url: str, output: str | Path, actions: list[tuple[str, object]]
             lambda request: _log_event(
                 log_lines,
                 "requestfailed",
-                f"{request.method} {request.url} -> {request.failure.error_text if request.failure else 'unknown error'}",
+                f"{request.method} {request.url} -> {request.failure or 'unknown error'}",
             ),
         )
 

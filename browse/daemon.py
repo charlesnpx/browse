@@ -605,7 +605,7 @@ class BrowseDaemon:
                 managed,
                 {
                     "type": "requestfailed",
-                    "message": f"{request.method} {request.url} -> {request.failure.error_text if request.failure else 'unknown error'}",
+                    "message": f"{request.method} {request.url} -> {request.failure or 'unknown error'}",
                 },
             ),
         )

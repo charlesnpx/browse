@@ -234,6 +234,12 @@ class DaemonTest(unittest.TestCase):
         with self.assertRaises(DaemonProtocolError):
             self.daemon.handle("route", {"action": "clear", "route_id": "missing"})
 
+    def test_requestfailed_listener_logs_failure_text(self):
+        request = mock.Mock(method="GET", url="http://localhost/api/x", failure="net::ERR_FAILED")
+        self.page.events["requestfailed"](request)
+        entry = self.daemon.handle("console", {})["entries"][-1]
+        self.assertEqual(entry["message"], "GET http://localhost/api/x -> net::ERR_FAILED")
+
     def test_route_add_rejects_invalid_input(self):
         for params in ({"abort": "timeout"}, {"times": 0}, {"status": 0}):
             with self.assertRaises(DaemonProtocolError):
