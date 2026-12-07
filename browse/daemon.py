@@ -62,10 +62,7 @@ ROUTE_ABORT_CODES = frozenset(
     }
 )
 
-INSPECT_JS = r"""
-(opts) => {
-  const MAX_ITEMS = 120;
-  const INCLUDE_OFFSCREEN = !!(opts && opts.includeOffscreen);
+SCOPE_HELPERS_JS = r"""
   const baseScopeSelectors = [
     '[role="dialog"]',
     '[role="listbox"]',
@@ -75,6 +72,88 @@ INSPECT_JS = r"""
   ];
   const extraOverlay = (opts && Array.isArray(opts.overlaySelectors)) ? opts.overlaySelectors : [];
   const scopeSelectors = baseScopeSelectors.concat(extraOverlay);
+  const cssEscape = (value) => {
+    if (globalThis.CSS && CSS.escape) return CSS.escape(value);
+    return String(value).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+  };
+  const isVisible = (el, includeOffscreen = true) => {
+    if (!el || !(el instanceof Element)) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    if (!includeOffscreen) {
+      if (rect.bottom <= 0 || rect.right <= 0) return false;
+      if (rect.top >= window.innerHeight || rect.left >= window.innerWidth) return false;
+    }
+    return true;
+  };
+  const cssPath = (el) => {
+    if (!el || el.nodeType !== 1) return null;
+    if (el.id) return `#${cssEscape(el.id)}`;
+    const segments = [];
+    let node = el;
+    while (node && node.nodeType === 1 && node !== document.body) {
+      const tag = node.tagName.toLowerCase();
+      const parent = node.parentElement;
+      if (!parent) { segments.unshift(tag); break; }
+      const siblings = Array.from(parent.children).filter((c) => c.tagName === node.tagName);
+      const index = siblings.indexOf(node) + 1;
+      segments.unshift(`${tag}:nth-of-type(${index})`);
+      node = parent;
+    }
+    segments.unshift('body');
+    return segments.join(' > ');
+  };
+  // Elements from the root down that set a z-index and create a stacking context.
+  const stackingChain = (el) => {
+    const chain = [];
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.zIndex === 'auto') continue;
+      const z = parseInt(style.zIndex, 10);
+      if (Number.isNaN(z)) continue;
+      const parentDisplay = node.parentElement ? getComputedStyle(node.parentElement).display : '';
+      if (style.position !== 'static' || /flex|grid/.test(parentDisplay)) chain.push({ el: node, z });
+    }
+    return chain.reverse();
+  };
+  const zIndexOf = (el) => {
+    const chain = stackingChain(el);
+    return chain.length ? chain[0].z : 0;
+  };
+  const domOrder = (a, b) => {
+    if (a.contains(b)) return -1;
+    if (b.contains(a)) return 1;
+    return (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? 1 : -1;
+  };
+  // Compare stacking contexts from the root down. Higher z-index first. On a
+  // tie, an ancestor sorts before its descendants; otherwise the later DOM node
+  // (usually a later portal) sorts first.
+  const compareScopes = (a, b) => {
+    if (a === b) return 0;
+    const ca = stackingChain(a);
+    const cb = stackingChain(b);
+    for (let i = 0; i < Math.max(ca.length, cb.length); i++) {
+      const sa = ca[i];
+      const sb = cb[i];
+      if (sa && sb && sa.el === sb.el) continue;
+      const dz = (sb ? sb.z : 0) - (sa ? sa.z : 0);
+      if (dz) return dz;
+      const na = sa ? sa.el : a;
+      const nb = sb ? sb.el : b;
+      if (na !== nb) return domOrder(na, nb);
+    }
+    return domOrder(a, b);
+  };
+  const topmostOf = (nodes) => nodes.reduce((top, n) => (top === null || compareScopes(n, top) < 0 ? n : top), null);
+"""
+
+INSPECT_JS = r"""
+(opts) => {
+  const MAX_ITEMS = 120;
+  const INCLUDE_OFFSCREEN = !!(opts && opts.includeOffscreen);
+""" + SCOPE_HELPERS_JS + r"""
   const interactiveSelectors = [
     'button',
     'a[href]',
@@ -85,24 +164,6 @@ INSPECT_JS = r"""
     '[tabindex]',
     '[contenteditable="true"]',
   ];
-
-  const cssEscape = (value) => {
-    if (globalThis.CSS && CSS.escape) return CSS.escape(value);
-    return String(value).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-  };
-
-  const isVisible = (el) => {
-    if (!el || !(el instanceof Element)) return false;
-    const style = getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return false;
-    if (!INCLUDE_OFFSCREEN) {
-      if (rect.bottom <= 0 || rect.right <= 0) return false;
-      if (rect.top >= window.innerHeight || rect.left >= window.innerWidth) return false;
-    }
-    return true;
-  };
 
   const isEnabled = (el) => !el.matches(':disabled,[disabled],[aria-disabled="true"]');
 
@@ -174,26 +235,6 @@ INSPECT_JS = r"""
     return fallback.length > 80 ? fallback.slice(0, 77) + '...' : fallback;
   };
 
-  const cssPath = (el) => {
-    if (el.id) return `#${cssEscape(el.id)}`;
-    const segments = [];
-    let node = el;
-    while (node && node.nodeType === 1 && node !== document.body) {
-      const tag = node.tagName.toLowerCase();
-      const parent = node.parentElement;
-      if (!parent) {
-        segments.unshift(tag);
-        break;
-      }
-      const siblings = Array.from(parent.children).filter((child) => child.tagName === node.tagName);
-      const index = siblings.indexOf(node) + 1;
-      segments.unshift(`${tag}:nth-of-type(${index})`);
-      node = parent;
-    }
-    segments.unshift('body');
-    return segments.join(' > ');
-  };
-
   const scopeName = (el, index) => {
     const role = implicitRole(el) || el.getAttribute('role') || 'group';
     const name = accessibleName(el);
@@ -202,7 +243,8 @@ INSPECT_JS = r"""
   };
 
   const scopeNodes = Array.from(document.querySelectorAll(scopeSelectors.join(',')))
-    .filter(isVisible)
+    .filter((el) => isVisible(el, INCLUDE_OFFSCREEN))
+    .sort(compareScopes)
     .map((el, index) => {
       const rect = el.getBoundingClientRect();
       return {
@@ -211,24 +253,24 @@ INSPECT_JS = r"""
         selector: cssPath(el),
         role: implicitRole(el) || el.getAttribute('role') || 'scope',
         rect: {top: rect.top, left: rect.left, width: rect.width, height: rect.height},
-        zIndex: parseInt(getComputedStyle(el).zIndex || '0', 10) || 0,
+        zIndex: zIndexOf(el),
         el,
       };
-    })
-    .sort((a, b) => (b.zIndex - a.zIndex) || (b.rect.width * b.rect.height - a.rect.width * a.rect.height));
+    });
 
-  const ownerScope = (el) => {
-    for (const scope of scopeNodes) {
-      if (scope.el === el) continue;
-      if (scope.el.contains(el)) return scope;
+  const ancestorScopes = (el) => scopeNodes.filter((scope) => scope.el !== el && scope.el.contains(el));
+  const ownerScope = (ancestors) => {
+    let owner = null;
+    for (const scope of ancestors) {
+      if (owner === null || owner.el.contains(scope.el)) owner = scope;
     }
-    return null;
+    return owner;
   };
 
   const uniqueNodes = [];
   const seen = new Set();
   Array.from(document.querySelectorAll(interactiveSelectors.join(','))).forEach((el) => {
-    if (!(el instanceof Element) || seen.has(el) || !isVisible(el)) return;
+    if (!(el instanceof Element) || seen.has(el) || !isVisible(el, INCLUDE_OFFSCREEN)) return;
     const role = implicitRole(el);
     if (!role && !el.hasAttribute('tabindex') && el.getAttribute('contenteditable') !== 'true') return;
     seen.add(el);
@@ -239,7 +281,8 @@ INSPECT_JS = r"""
 
   const items = uniqueNodes.slice(0, MAX_ITEMS).map((el) => {
     const rect = el.getBoundingClientRect();
-    const scope = ownerScope(el);
+    const ancestors = ancestorScopes(el);
+    const scope = ownerScope(ancestors);
     const role = implicitRole(el) || el.getAttribute('role') || 'generic';
     const name = accessibleName(el);
     const text = textOf(el);
@@ -248,6 +291,7 @@ INSPECT_JS = r"""
     return {
       selector: cssPath(el),
       scopeId: scope ? scope.id : 'page',
+      ancestorScopeIds: ancestors.map((s) => s.id).concat(['page']),
       scopeLabel: scope ? scope.label : 'page',
       role,
       name,
@@ -281,63 +325,13 @@ INSPECT_JS = r"""
 }
 """
 
-FOCUSED_JS = r"""
-() => {
-  const el = document.activeElement;
-  if (!el || !(el instanceof Element)) return null;
-  const role = el.getAttribute('role') || el.tagName.toLowerCase();
-  const name = el.getAttribute('aria-label') || el.getAttribute('name') || el.textContent || '';
-  return { role, name: name.trim().slice(0, 80) };
-}
-"""
-
 SIGNATURE_JS = r"""
 (opts) => {
-  const baseScopeSelectors = [
-    '[role="dialog"]',
-    '[role="listbox"]',
-    '[role="menu"]',
-    '[role="grid"]',
-    '[role="tree"]',
-  ];
-  const extraOverlay = (opts && Array.isArray(opts.overlaySelectors)) ? opts.overlaySelectors : [];
-  const scopeSelectors = baseScopeSelectors.concat(extraOverlay);
-  const isVisible = (el) => {
-    const style = getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
-  const cssEscape = (value) => {
-    if (globalThis.CSS && CSS.escape) return CSS.escape(value);
-    return String(value).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-  };
-  const cssPath = (el) => {
-    if (!el || el.nodeType !== 1) return null;
-    if (el.id) return `#${cssEscape(el.id)}`;
-    const segments = [];
-    let node = el;
-    while (node && node.nodeType === 1 && node !== document.body) {
-      const tag = node.tagName.toLowerCase();
-      const parent = node.parentElement;
-      if (!parent) { segments.unshift(tag); break; }
-      const siblings = Array.from(parent.children).filter((c) => c.tagName === node.tagName);
-      const index = siblings.indexOf(node) + 1;
-      segments.unshift(`${tag}:nth-of-type(${index})`);
-      node = parent;
-    }
-    segments.unshift('body');
-    return segments.join(' > ');
-  };
-  const scopeNodes = Array.from(document.querySelectorAll(scopeSelectors.join(','))).filter(isVisible);
+""" + SCOPE_HELPERS_JS + r"""
+  const scopeNodes = Array.from(document.querySelectorAll(scopeSelectors.join(','))).filter((el) => isVisible(el));
   let topScopeLabel = 'page';
-  if (scopeNodes.length) {
-    let topMost = scopeNodes[0];
-    let topZ = parseInt(getComputedStyle(topMost).zIndex || '0', 10) || 0;
-    for (const candidate of scopeNodes) {
-      const z = parseInt(getComputedStyle(candidate).zIndex || '0', 10) || 0;
-      if (z > topZ) { topMost = candidate; topZ = z; }
-    }
+  const topMost = topmostOf(scopeNodes);
+  if (topMost) {
     const role = topMost.getAttribute('role') || topMost.tagName.toLowerCase();
     const name = topMost.getAttribute('aria-label') || (topMost.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60);
     topScopeLabel = name ? `${role}: ${name}` : role;
@@ -369,50 +363,9 @@ ELEMENT_STATE_JS = r"""
 
 TOP_SCOPE_JS = r"""
 (opts) => {
-  const baseScopeSelectors = [
-    '[role="dialog"]',
-    '[role="listbox"]',
-    '[role="menu"]',
-    '[role="grid"]',
-    '[role="tree"]',
-  ];
-  const extraOverlay = (opts && Array.isArray(opts.overlaySelectors)) ? opts.overlaySelectors : [];
-  const scopeSelectors = baseScopeSelectors.concat(extraOverlay);
-  const isVisible = (el) => {
-    const style = getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
-  const cssEscape = (value) => {
-    if (globalThis.CSS && CSS.escape) return CSS.escape(value);
-    return String(value).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-  };
-  const cssPath = (el) => {
-    if (el.id) return `#${cssEscape(el.id)}`;
-    const segments = [];
-    let node = el;
-    while (node && node.nodeType === 1 && node !== document.body) {
-      const tag = node.tagName.toLowerCase();
-      const parent = node.parentElement;
-      if (!parent) { segments.unshift(tag); break; }
-      const siblings = Array.from(parent.children).filter((c) => c.tagName === node.tagName);
-      const index = siblings.indexOf(node) + 1;
-      segments.unshift(`${tag}:nth-of-type(${index})`);
-      node = parent;
-    }
-    segments.unshift('body');
-    return segments.join(' > ');
-  };
-  const nodes = Array.from(document.querySelectorAll(scopeSelectors.join(','))).filter(isVisible);
-  if (!nodes.length) return null;
-  let top = nodes[0];
-  let topZ = parseInt(getComputedStyle(top).zIndex || '0', 10) || 0;
-  for (const n of nodes) {
-    const z = parseInt(getComputedStyle(n).zIndex || '0', 10) || 0;
-    if (z > topZ) { top = n; topZ = z; }
-  }
-  return cssPath(top);
+""" + SCOPE_HELPERS_JS + r"""
+  const top = topmostOf(Array.from(document.querySelectorAll(scopeSelectors.join(','))).filter((el) => isVisible(el)));
+  return top ? cssPath(top) : null;
 }
 """
 
@@ -435,28 +388,39 @@ TARGET_KIND_JS = r"""
 
 PICKER_VIEW_JS = r"""
 (opts) => {
+""" + SCOPE_HELPERS_JS + r"""
   const baseRoots = ['[role="dialog"]'];
   const extraRoots = (opts && Array.isArray(opts.dayPickerRootSelectors)) ? opts.dayPickerRootSelectors : [];
   const yearViews = (opts && Array.isArray(opts.yearViewSelectors)) ? opts.yearViewSelectors : [];
   const monthViews = (opts && Array.isArray(opts.monthViewSelectors)) ? opts.monthViewSelectors : [];
   const rootSelector = baseRoots.concat(extraRoots).join(',');
-  const popover = rootSelector ? document.querySelector(rootSelector) : null;
+  let popover = topmostOf(Array.from(document.querySelectorAll(rootSelector)).filter((el) => isVisible(el)));
   if (!popover) return { ok: false, reason: 'no-popover' };
-  const grid = popover.querySelector('[role="grid"]');
+  const visibleGrid = (el) => Array.from(el.querySelectorAll('[role="grid"]')).find((g) => isVisible(g)) || null;
+  const innerWithGrid = Array.from(popover.querySelectorAll(rootSelector))
+    .filter((el) => isVisible(el) && visibleGrid(el))
+    .reduce((best, el) => {
+      if (!best || best.contains(el)) return el;
+      if (el.contains(best)) return best;
+      return compareScopes(el, best) < 0 ? el : best;
+    }, null);
+  if (innerWithGrid) popover = innerWithGrid;
+  const selector = cssPath(popover);
+  const grid = visibleGrid(popover);
   if (grid) {
     const cells = Array.from(grid.querySelectorAll('[role="gridcell"]'));
-    if (!cells.length) return { ok: false, view: 'unknown', reason: 'empty-grid' };
+    if (!cells.length) return { selector, ok: false, view: 'unknown', reason: 'empty-grid' };
     const firstTop = Math.round(cells[0].getBoundingClientRect().top);
     const firstRow = cells.filter((c) => Math.abs(Math.round(c.getBoundingClientRect().top) - firstTop) < 3);
-    return { ok: firstRow.length === 7, view: firstRow.length === 7 ? 'day' : 'unknown', cells: cells.length, columns: firstRow.length };
+    return { selector, ok: firstRow.length === 7, view: firstRow.length === 7 ? 'day' : 'unknown', cells: cells.length, columns: firstRow.length };
   }
   if (yearViews.length && popover.querySelector(yearViews.join(','))) {
-    return { ok: false, view: 'year', reason: 'year-only-picker' };
+    return { selector, ok: false, view: 'year', reason: 'year-only-picker' };
   }
   if (monthViews.length && popover.querySelector(monthViews.join(','))) {
-    return { ok: false, view: 'month', reason: 'month-only-picker' };
+    return { selector, ok: false, view: 'month', reason: 'month-only-picker' };
   }
-  return { ok: false, view: 'unknown', reason: 'no-grid' };
+  return { selector, ok: false, view: 'unknown', reason: 'no-grid' };
 }
 """
 
@@ -872,8 +836,12 @@ class BrowseDaemon:
                 groups[scope["id"]] = {"scope_id": scope["id"], "label": scope["label"], "items": []}
             for item in snapshot.get("items", []):
                 scope_id = item.get("scopeId") or "page"
-                key = (scope_id, item.get("role") or "", item.get("name") or item.get("text") or item.get("selector"))
-                scope_counts[key] = scope_counts.get(key, 0) + 1
+                role_key = item.get("role") or ""
+                name_key = item.get("name") or item.get("text") or item.get("selector")
+                for ancestor_id in item.get("ancestorScopeIds") or [scope_id]:
+                    ancestor_key = (ancestor_id, role_key, name_key)
+                    scope_counts[ancestor_key] = scope_counts.get(ancestor_key, 0) + 1
+                key = (scope_id, role_key, name_key)
                 target_id = uuid.uuid4().hex[:10]
                 scope_label = item.get("scopeLabel") or groups.get(scope_id, {"label": "page"})["label"]
                 scope_selector = None
@@ -894,6 +862,7 @@ class BrowseDaemon:
                 )
                 self.target_registry[(managed.page_id, target_id)] = recipe
                 item_payload = dict(item)
+                item_payload.pop("ancestorScopeIds", None)
                 item_payload["target_id"] = target_id
                 groups.setdefault(scope_id, {"scope_id": scope_id, "label": scope_label, "items": []})["items"].append(item_payload)
             ordered_groups = []
@@ -1314,16 +1283,18 @@ class BrowseDaemon:
 
             current_step = "pick-day"
             day_name = str(parsed.day)
-            day_locator = managed.page.get_by_role("gridcell", name=day_name, exact=True)
+            picker_selector = view_info.get("selector")
+            picker = managed.page.locator(picker_selector).first if picker_selector else managed.page
+            day_locator = picker.get_by_role("gridcell", name=day_name, exact=True)
             if day_locator.count() == 0:
-                day_locator = managed.page.get_by_role("button", name=day_name, exact=True)
+                day_locator = picker.get_by_role("button", name=day_name, exact=True)
             if day_locator.count() == 0:
                 raise DaemonProtocolError("date_day_not_found", f"Could not find day cell `{day_name}` in the day grid.")
             day_locator.first.click()
             steps.append({"step": "pick-day", "ok": True, "day": day_name})
 
             current_step = "confirm"
-            ok_button = managed.page.get_by_role("button", name="OK")
+            ok_button = picker.get_by_role("button", name=re.compile(r"^\s*ok\s*$", re.IGNORECASE))
             if ok_button.count():
                 ok_button.first.click()
                 steps.append({"step": "confirm", "ok": True})
