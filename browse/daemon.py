@@ -26,6 +26,24 @@ from browse.protocol import DaemonResponse, json_safe, session_socket_path
 
 DEFAULT_IDLE_TIMEOUT_SECONDS = 900
 ROUTE_PUMP_INTERVAL_SECONDS = 0.05
+ROUTE_ABORT_CODES = frozenset(
+    {
+        "aborted",
+        "accessdenied",
+        "addressunreachable",
+        "blockedbyclient",
+        "blockedbyresponse",
+        "connectionaborted",
+        "connectionclosed",
+        "connectionfailed",
+        "connectionrefused",
+        "connectionreset",
+        "internetdisconnected",
+        "namenotresolved",
+        "timedout",
+        "failed",
+    }
+)
 
 INSPECT_JS = r"""
 (opts) => {
@@ -898,20 +916,34 @@ class BrowseDaemon:
         contexts = list(self.browser.contexts)
         if not contexts:
             raise DaemonProtocolError("no_context", "No browser context is available to route.")
+        abort = params.get("abort")
+        if abort is not None and abort not in ROUTE_ABORT_CODES:
+            raise DaemonProtocolError(
+                "invalid_route",
+                f"Unknown abort code `{abort}`. Use one of: {', '.join(sorted(ROUTE_ABORT_CODES))}.",
+            )
         times = params.get("times")
+        times = int(times) if times is not None else None
+        if times is not None and times < 1:
+            raise DaemonProtocolError("invalid_route", "--times must be at least 1.")
+        status = params.get("status")
+        status = int(status) if status is not None else 500
+        if not 100 <= status <= 599:
+            raise DaemonProtocolError("invalid_route", "--status must be an HTTP status code from 100 to 599.")
         record = RouteRecord(
             route_id=uuid.uuid4().hex[:8],
             glob=params["glob"],
-            status=int(params.get("status") or 500),
+            status=status,
             body=params.get("body") or "",
             content_type=params.get("content_type") or "application/json",
-            abort=params.get("abort"),
-            times=int(times) if times is not None else None,
-            contexts=contexts,
+            abort=abort,
+            times=times,
         )
 
         def handler(route: Any, request: Any, record: RouteRecord = record) -> None:
             record.hits += 1
+            if record.times is not None and record.hits >= record.times:
+                self.routes.pop(record.route_id, None)
             action = f"abort:{record.abort}" if record.abort else str(record.status)
             self._log_route_hit(request, f"{action} {request.method} {request.url} (route {record.route_id})")
             if record.abort:
@@ -920,11 +952,16 @@ class BrowseDaemon:
                 route.fulfill(status=record.status, body=record.body, content_type=record.content_type)
 
         record.handler = handler
-        for context in contexts:
-            if record.times is None:
-                context.route(record.glob, handler)
-            else:
-                context.route(record.glob, handler, times=record.times)
+        try:
+            for context in contexts:
+                if record.times is None:
+                    context.route(record.glob, handler)
+                else:
+                    context.route(record.glob, handler, times=record.times)
+                record.contexts.append(context)
+        except Exception:
+            self._remove_route(record)
+            raise
         self.routes[record.route_id] = record
         return record
 
@@ -941,6 +978,11 @@ class BrowseDaemon:
             page = request.frame.page
         except Exception:
             page = None
+        if page is not None and id(page) not in self.pages:
+            try:
+                self.refresh_pages()
+            except Exception:
+                pass
         managed = self.pages.get(id(page)) if page is not None else None
         if managed is None and self.selected_page_id is not None:
             managed = next((item for item in self.pages.values() if item.page_id == self.selected_page_id), None)
@@ -948,6 +990,10 @@ class BrowseDaemon:
             self._append_console_entry(managed, {"type": "route", "message": message})
 
     def pump_events(self) -> None:
+        try:
+            self.refresh_pages()
+        except Exception:
+            return
         for managed in list(self.pages.values()):
             try:
                 managed.page.wait_for_timeout(1)

@@ -28,6 +28,13 @@ class CliParsingTest(unittest.TestCase):
         self.assertEqual(args.text, "Completed")
         self.assertEqual(args.if_version, 4)
 
+    def test_route_add_abort_flag_does_not_consume_glob(self):
+        parser = cli.build_parser()
+        args = parser.parse_args(["route", "add", "--abort", "**/api/slow"])
+        self.assertEqual(args.glob, "**/api/slow")
+        self.assertTrue(args.abort)
+        self.assertEqual(args.abort_code, "failed")
+
     @mock.patch("browse.cli.send_request")
     @mock.patch("browse.cli.ensure_daemon_running")
     @mock.patch("browse.cli.load_config")

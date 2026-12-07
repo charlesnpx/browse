@@ -230,8 +230,24 @@ class DaemonTest(unittest.TestCase):
         handler(route, mock.Mock(method="GET", url="http://localhost/api/x"))
         route.abort.assert_called_once_with("failed")
         route.fulfill.assert_not_called()
+        self.assertEqual(self.daemon.routes, {})
         with self.assertRaises(DaemonProtocolError):
             self.daemon.handle("route", {"action": "clear", "route_id": "missing"})
+
+    def test_route_add_rejects_invalid_input(self):
+        for params in ({"abort": "timeout"}, {"times": 0}, {"status": 0}):
+            with self.assertRaises(DaemonProtocolError):
+                self.daemon.handle("route", {"action": "add", "glob": "**/x", **params})
+        self.assertEqual(self.daemon.browser.contexts[0].routes, [])
+
+    def test_pump_events_uses_newly_opened_page_after_tracked_page_closes(self):
+        new_page = FakePage()
+        new_page.wait_for_timeout = mock.Mock()
+        self.daemon.browser.contexts[0].pages = [new_page]
+
+        self.daemon.pump_events()
+
+        new_page.wait_for_timeout.assert_called_once_with(1)
 
     def test_assert_version_detects_external_state_change(self):
         managed = next(iter(self.daemon.pages.values()))

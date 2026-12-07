@@ -115,7 +115,7 @@ browse screenshot --output /tmp/page.png
 
 ```bash
 browse route add "**/reports/*/scorecard" --status 500 --body '{"error":"boom"}'
-browse route add "**/api/slow" --abort timedout --times 1
+browse route add "**/api/slow" --abort --abort-code timedout --times 1
 browse route list
 browse route clear <route_id>
 browse route clear

@@ -25,7 +25,7 @@ from browse.config import (
     prompt_for_config,
     save_config,
 )
-from browse.daemon import DEFAULT_IDLE_TIMEOUT_SECONDS, ensure_daemon_running
+from browse.daemon import DEFAULT_IDLE_TIMEOUT_SECONDS, ROUTE_ABORT_CODES, ensure_daemon_running
 from browse.protocol import DaemonClientError, send_request
 from browse.skills import NO_SUPPORTED_CLIS_MESSAGE, install_skills, run_install_contract
 
@@ -174,7 +174,8 @@ def build_parser() -> argparse.ArgumentParser:
     route_add_parser.add_argument("--status", type=int, default=500)
     route_add_parser.add_argument("--body", default="")
     route_add_parser.add_argument("--content-type", default="application/json")
-    route_add_parser.add_argument("--abort", nargs="?", const="failed", default=None, help="Abort instead of fulfilling (optional error code, default: failed)")
+    route_add_parser.add_argument("--abort", action="store_true", help="Abort matching requests instead of fulfilling them")
+    route_add_parser.add_argument("--abort-code", default="failed", choices=sorted(ROUTE_ABORT_CODES), help="Error code used with --abort (default: failed)")
     route_add_parser.add_argument("--times", type=int, default=None, help="Only match this many requests")
     route_add_parser.add_argument("--port", type=int, default=None)
     route_add_parser.set_defaults(handler=cmd_route_add)
@@ -496,7 +497,7 @@ def cmd_route_add(args) -> CommandResult:
         "status": args.status,
         "body": args.body,
         "content_type": args.content_type,
-        "abort": args.abort,
+        "abort": args.abort_code if args.abort else None,
         "times": args.times,
     }
     return CommandResult(exit_code=0, data=_daemon_call(args, "route", params))
