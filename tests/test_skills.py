@@ -64,6 +64,19 @@ class SkillInstallTest(unittest.TestCase):
                     [f["path"] for f in installed["targets"][target]["files"]],
                 )
 
+    def test_uninstall_lists_the_files_install_reported(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stage = str(Path(tmpdir) / "stage")
+            installed = delegated_result("install", perform=True, install_root=stage)
+            uninstalled = delegated_result("uninstall", perform=True, install_root=stage)
+            repeated = delegated_result("uninstall", perform=True, install_root=stage)
+            for target in ("claude", "codex", "agy"):
+                expected = [f["path"] for f in installed["targets"][target]["files"]]
+                self.assertEqual([f["path"] for f in uninstalled["targets"][target]["files"]], expected)
+                self.assertEqual([f["path"] for f in repeated["targets"][target]["files"]], expected)
+                for path in expected:
+                    self.assertFalse(Path(path).exists())
+
     def test_delegated_result_accepts_tools_target_without_files(self):
         result = delegated_result("plan", "tools")
 
