@@ -66,6 +66,10 @@ class DaemonClientError(BrowseError):
     """Raised when the CLI cannot talk to a running browse daemon."""
 
 
+class DaemonNotRunningError(DaemonClientError):
+    """No daemon is listening: the socket is missing or refuses connections."""
+
+
 def session_socket_path(port: int = DEFAULT_PORT) -> Path:
     return DEFAULT_SESSION_DIR / SOCKET_TEMPLATE.format(port=port)
 
@@ -94,7 +98,7 @@ def send_request(port: int, command: str, params: dict[str, Any] | None = None, 
     effective_timeout = _resolve_timeout(timeout)
     socket_path = session_socket_path(port)
     if not socket_path.exists():
-        raise DaemonClientError(
+        raise DaemonNotRunningError(
             f"No browse session is running for port {port}. Run `browse session start` after `browse chrome`."
         )
 
@@ -114,11 +118,11 @@ def send_request(port: int, command: str, params: dict[str, Any] | None = None, 
                 if b"\n" in chunk:
                     break
     except FileNotFoundError as exc:
-        raise DaemonClientError(
+        raise DaemonNotRunningError(
             f"No browse session is running for port {port}. Run `browse session start` after `browse chrome`."
         ) from exc
     except ConnectionRefusedError as exc:
-        raise DaemonClientError(
+        raise DaemonNotRunningError(
             f"The browse session socket exists at port {port} but the daemon is not accepting connections. Run `browse session start`."
         ) from exc
     except socket.timeout as exc:
