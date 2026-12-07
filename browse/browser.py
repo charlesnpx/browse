@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import socket
 import subprocess
 import sys
 import time
@@ -14,7 +13,6 @@ DEFAULT_PORT = 9222
 DEFAULT_VIEWPORT = {"width": 1440, "height": 900}
 DEFAULT_PROFILE_DIR = Path.home() / ".browse" / "chrome-profile"
 DEFAULT_CDP_HOST = "127.0.0.1"
-LOG_SUFFIX = ".log"
 BROWSER_CANDIDATES = [
     Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
     Path("/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
@@ -36,31 +34,6 @@ class BrowserLaunchConfig:
     @property
     def cdp_url(self) -> str:
         return f"http://{DEFAULT_CDP_HOST}:{self.port}"
-
-
-@dataclass(frozen=True)
-class BrowserLaunchResult:
-    executable: Path
-    port: int
-    profile_dir: Path
-    process_id: int | None
-
-    @property
-    def cdp_url(self) -> str:
-        return f"http://{DEFAULT_CDP_HOST}:{self.port}"
-
-
-@dataclass(frozen=True)
-class SnapshotArtifactPaths:
-    screenshot_path: Path
-    log_path: Path
-
-
-@dataclass(frozen=True)
-class PreparedPage:
-    context: object
-    page: object
-    owns_context: bool
 
 
 def ensure_playwright_importable() -> None:
@@ -100,20 +73,6 @@ def verify_browser_runtime(*, install_bundled_chromium: bool = False) -> Path | 
         return resolve_browser_binary()
     except BrowseError:
         return None
-
-
-def build_snapshot_paths(output: str | Path) -> SnapshotArtifactPaths:
-    screenshot_path = Path(output).expanduser().resolve()
-    return SnapshotArtifactPaths(
-        screenshot_path=screenshot_path,
-        log_path=Path(f"{screenshot_path}{LOG_SUFFIX}"),
-    )
-
-
-def is_port_open(port: int, host: str = DEFAULT_CDP_HOST, timeout: float = 0.25) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout)
-        return sock.connect_ex((host, port)) == 0
 
 
 def find_chrome_pids_using_profile(profile_dir: Path) -> list[int]:
@@ -196,27 +155,6 @@ class _PersistentContextHandle:
     def __exit__(self, *_args):
         self.close()
         return False
-
-    def wait_until_closed(self) -> None:
-        closed_event = {"flag": False}
-
-        def _on_close(_ctx) -> None:
-            closed_event["flag"] = True
-
-        try:
-            self.context.on("close", _on_close)
-        except Exception:
-            pass
-
-        try:
-            while not closed_event["flag"]:
-                try:
-                    _ = self.context.pages
-                except Exception:
-                    break
-                time.sleep(0.5)
-        finally:
-            pass
 
     def close(self) -> None:
         if self._closed:
@@ -469,90 +407,6 @@ def connect_over_cdp(
         ) from exc
 
     return manager, browser
-
-
-def prepare_page(browser, url: str) -> PreparedPage:
-    owns_context = not browser.contexts
-    context = browser.contexts[0] if browser.contexts else browser.new_context(viewport=DEFAULT_VIEWPORT)
-    page = context.new_page()
-    page.set_viewport_size(DEFAULT_VIEWPORT)
-    page.goto(url, wait_until="networkidle")
-    return PreparedPage(context=context, page=page, owns_context=owns_context)
-
-
-def cleanup_prepared_page(prepared_page: PreparedPage) -> None:
-    if prepared_page.owns_context:
-        prepared_page.context.close()
-    else:
-        prepared_page.page.close()
-
-
-def open_page(url: str, port: int) -> str:
-    manager, browser = connect_over_cdp(port)
-    try:
-        prepared_page = prepare_page(browser, url)
-        return prepared_page.page.url
-    finally:
-        manager.__exit__(None, None, None)
-
-
-def _log_event(log_lines: list[str], kind: str, message: str) -> None:
-    log_lines.append(f"[{kind}] {message}")
-
-
-def run_snapshot(url: str, output: str | Path, actions: list[tuple[str, object]], port: int, full_page: bool) -> SnapshotArtifactPaths:
-    artifact_paths = build_snapshot_paths(output)
-    artifact_paths.screenshot_path.parent.mkdir(parents=True, exist_ok=True)
-    log_lines: list[str] = [f"[info] URL: {url}", f"[info] Output: {artifact_paths.screenshot_path}"]
-
-    manager, browser = connect_over_cdp(port)
-    prepared_page = None
-    try:
-        _log_event(log_lines, "step", f"0. goto {url}")
-        prepared_page = prepare_page(browser, url)
-        page = prepared_page.page
-
-        page.on("console", lambda msg: _log_event(log_lines, f"console:{msg.type}", msg.text))
-        page.on("pageerror", lambda exc: _log_event(log_lines, "pageerror", str(exc)))
-        page.on(
-            "requestfailed",
-            lambda request: _log_event(
-                log_lines,
-                "requestfailed",
-                f"{request.method} {request.url} -> {request.failure or 'unknown error'}",
-            ),
-        )
-
-        for index, (action_name, payload) in enumerate(actions, start=1):
-            _log_event(log_lines, "step", f"{index}. {action_name} {payload}")
-            try:
-                if action_name == "wait-for":
-                    page.wait_for_selector(str(payload))
-                elif action_name == "click":
-                    page.locator(str(payload)).click()
-                elif action_name == "fill":
-                    selector, value = payload
-                    page.locator(str(selector)).fill(str(value))
-                elif action_name == "sleep-ms":
-                    page.wait_for_timeout(int(payload))
-                else:  # pragma: no cover - parser constrains action names
-                    raise BrowseError(f"Unsupported action: {action_name}")
-            except Exception as exc:
-                _log_event(log_lines, "error", f"Step {index} failed: {exc}")
-                raise BrowseError(f"Snapshot action failed at step {index}: {action_name} {payload}") from exc
-
-        page.screenshot(path=str(artifact_paths.screenshot_path), full_page=full_page)
-        _log_event(log_lines, "info", f"Wrote screenshot to {artifact_paths.screenshot_path}")
-    except Exception:
-        artifact_paths.log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
-        raise
-    else:
-        artifact_paths.log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
-        return artifact_paths
-    finally:
-        if prepared_page is not None:
-            cleanup_prepared_page(prepared_page)
-        manager.__exit__(None, None, None)
 
 
 def install_playwright_chromium() -> None:

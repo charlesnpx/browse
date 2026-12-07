@@ -10,9 +10,8 @@ from browse.skills import bundle_dir, delegated_result, install_skills
 
 
 class SkillInstallTest(unittest.TestCase):
-    @mock.patch("browse.skills.shutil.which")
     @mock.patch("browse.skills.Path.home")
-    def test_install_skills_copies_claude_codex_and_agy_assets(self, mock_home, mock_which):
+    def test_install_skills_copies_claude_codex_and_agy_assets(self, mock_home):
         with tempfile.TemporaryDirectory() as tmpdir:
             home = Path(tmpdir) / "home"
             codex_home = Path(tmpdir) / "codex"
@@ -20,7 +19,6 @@ class SkillInstallTest(unittest.TestCase):
             codex_home.mkdir(parents=True, exist_ok=True)
 
             mock_home.return_value = home
-            mock_which.side_effect = lambda name: f"/usr/local/bin/{name}" if name in {"claude", "codex"} else None
 
             with mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False):
                 installed = install_skills()

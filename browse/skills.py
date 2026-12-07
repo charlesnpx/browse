@@ -11,11 +11,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 
-NO_SUPPORTED_CLIS_MESSAGE = (
-    "  No supported CLIs found (claude, codex, agy).\n"
-    "  Install Claude Code, Codex CLI, or Antigravity CLI first."
-)
-
 Target = Literal["claude", "codex", "agy", "tools", "all"]
 Operation = Literal["plan", "install", "uninstall"]
 
@@ -119,6 +114,10 @@ def delegated_result(
 
     specs = _target_specs(target, install_root)
     for target_name, pairs in specs.items():
+        uninstall_records: list[dict[str, str]] = []
+        if operation == "uninstall":
+            for _src, dst in pairs:
+                uninstall_records.extend(_records_for_dst(dst, include_hash=False))
         if operation == "install" and perform:
             for src, dst in pairs:
                 _copy_path(src, dst)
@@ -136,8 +135,8 @@ def delegated_result(
                     files.append({"path": str(dst.expanduser().resolve())})
             elif operation == "install":
                 files.extend(_records_for_dst(dst, include_hash=True))
-            else:
-                files.append({"path": str(dst.expanduser().resolve())})
+        if operation == "uninstall":
+            files = uninstall_records
         result["targets"][target_name] = {"files": files}
     return result
 

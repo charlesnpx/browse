@@ -8,7 +8,6 @@ from unittest import mock
 from browse.browser import (
     BrowserLaunchConfig,
     BrowseError,
-    build_snapshot_paths,
     cleanup_browse_chrome_processes,
     connect_over_cdp,
     launch_persistent_context_handle,
@@ -18,12 +17,6 @@ from browse.browser import (
 
 
 class BrowserHelpersTest(unittest.TestCase):
-    def test_build_snapshot_paths_appends_log_suffix(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            artifacts = build_snapshot_paths(Path(tmpdir) / "page.png")
-            self.assertTrue(str(artifacts.screenshot_path).endswith("page.png"))
-            self.assertEqual(str(artifacts.log_path), f"{artifacts.screenshot_path}.log")
-
     @mock.patch("browse.browser.BROWSER_CANDIDATES", [Path("/missing/browser")])
     def test_resolve_browser_binary_raises_friendly_error(self):
         with self.assertRaises(BrowseError) as exc:
