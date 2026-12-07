@@ -27,7 +27,7 @@ from browse.config import (
 )
 from browse.daemon import DEFAULT_IDLE_TIMEOUT_SECONDS, ROUTE_ABORT_CODES, ensure_daemon_running
 from browse.protocol import DaemonClientError, send_request
-from browse.skills import NO_SUPPORTED_CLIS_MESSAGE, install_skills, run_install_contract
+from browse.skills import install_skills, run_install_contract
 
 
 @dataclass(frozen=True)
@@ -265,9 +265,6 @@ def cmd_install_skills(args) -> CommandResult:
         installed = install_skills(target=target, install_root=install_root)
     else:
         installed = install_skills() if target == "all" else install_skills(target=target)
-    if not installed:
-        return CommandResult(exit_code=0, message=NO_SUPPORTED_CLIS_MESSAGE)
-
     lines = ["Installed skill assets:"]
     lines.extend(f"  {item}" for item in installed)
     return CommandResult(exit_code=0, message="\n".join(lines))
@@ -358,7 +355,7 @@ def _spawn_chrome_supervisor_detached(config: BrowserLaunchConfig) -> CommandRes
     import subprocess
     import time
 
-    from browse.protocol import send_request, DaemonClientError
+    from browse.protocol import send_request, DaemonClientError, DaemonNotRunningError
 
     # Already running?
     try:
@@ -371,30 +368,39 @@ def _spawn_chrome_supervisor_detached(config: BrowserLaunchConfig) -> CommandRes
                 "port": config.port,
             },
         )
-    except DaemonClientError:
+    except DaemonNotRunningError:
         pass
+    except DaemonClientError as exc:
+        return CommandResult(
+            exit_code=1,
+            data={
+                "command": "chrome-background",
+                "status": "busy",
+                "port": config.port,
+                "message": f"A browse daemon is already listening on port {config.port} but did not answer: {exc}",
+            },
+        )
 
     log_path = config.profile_dir.expanduser() / "supervisor.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_file = open(log_path, "ab")
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "browse.cli",
-            "chrome",
-            "--port",
-            str(config.port),
-            "--profile-dir",
-            str(config.profile_dir),
-        ],
-        stdout=log_file,
-        stderr=log_file,
-        stdin=subprocess.DEVNULL,
-        start_new_session=True,
-        env=os.environ.copy(),
-    )
-    log_file.close()
+    with open(log_path, "ab") as log_file:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "browse.cli",
+                "chrome",
+                "--port",
+                str(config.port),
+                "--profile-dir",
+                str(config.profile_dir),
+            ],
+            stdout=log_file,
+            stderr=log_file,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            env=os.environ.copy(),
+        )
 
     deadline = time.time() + 30.0
     while time.time() < deadline:
@@ -589,6 +595,8 @@ def main(argv: list[str] | None = None) -> int:
         print(result.message)
     if result.error:
         print(result.error, file=sys.stderr)
+    if result.exit_code == 0 and isinstance(result.data, dict) and result.data.get("ok") is False:
+        return 1
     return result.exit_code
 
 

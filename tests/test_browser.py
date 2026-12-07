@@ -8,21 +8,27 @@ from unittest import mock
 from browse.browser import (
     BrowserLaunchConfig,
     BrowseError,
-    build_snapshot_paths,
     cleanup_browse_chrome_processes,
     connect_over_cdp,
     launch_persistent_context_handle,
+    find_chrome_pids_using_profile,
     resolve_browser_binary,
     verify_browser_runtime,
 )
 
 
 class BrowserHelpersTest(unittest.TestCase):
-    def test_build_snapshot_paths_appends_log_suffix(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            artifacts = build_snapshot_paths(Path(tmpdir) / "page.png")
-            self.assertTrue(str(artifacts.screenshot_path).endswith("page.png"))
-            self.assertEqual(str(artifacts.log_path), f"{artifacts.screenshot_path}.log")
+    def test_profile_pid_search_matches_exact_profile_and_its_descendants(self):
+        rows = [
+            (10, 1, "Chrome --user-data-dir=/tmp/profile --foo"),
+            (11, 10, "Chrome Helper --type=renderer"),
+            (12, 11, "Chrome Helper (GPU)"),
+            (20, 1, "Chrome --user-data-dir=/tmp/profile-2"),
+            (21, 20, "Chrome Helper --type=renderer"),
+            (30, 1, "/Users/x/Library/Caches/ms-playwright/chromium-1/Google Chrome for Testing"),
+        ]
+        with mock.patch("browse.browser._list_processes", return_value=rows):
+            self.assertEqual(find_chrome_pids_using_profile(Path("/tmp/profile")), [10, 11, 12])
 
     @mock.patch("browse.browser.BROWSER_CANDIDATES", [Path("/missing/browser")])
     def test_resolve_browser_binary_raises_friendly_error(self):
@@ -81,18 +87,23 @@ class BrowserHelpersTest(unittest.TestCase):
 
     @mock.patch("browse.browser.time.sleep", return_value=None)
     @mock.patch("browse.browser.os.kill")
+    @mock.patch("browse.browser._list_processes")
     @mock.patch("browse.browser.find_chrome_pids_using_profile")
-    def test_cleanup_browse_chrome_processes_terminates_then_kills_remaining(self, mock_find, mock_kill, _mock_sleep):
-        # 1: initial scan; 2: post-SIGTERM still has 200; 3: still 200 → break;
-        # 4: SIGKILL loop scan; 5: final scan after kill.
-        call_results = [
-            [100, 200, 300],
-            [200],
-            [],
-            [200],
-            [],
-        ]
-        mock_find.side_effect = lambda _profile_dir: call_results.pop(0) if call_results else []
+    def test_cleanup_kills_helpers_that_outlive_the_parent(self, mock_find, mock_list, mock_kill, _mock_sleep):
+        # After the parent exits, helper 200 is reparented and no longer found
+        # through the profile argv, but it is still running.
+        scans = [[100, 200, 300]]
+        mock_find.side_effect = lambda _profile_dir: scans.pop(0) if scans else []
+        live = {"pids": {100, 200, 300}}
+        mock_list.side_effect = lambda: [(pid, 1, "") for pid in live["pids"]]
+
+        def kill(pid, sig):
+            if sig == 15 and pid != 200:
+                live["pids"].discard(pid)
+            if sig == 9:
+                live["pids"].discard(pid)
+
+        mock_kill.side_effect = kill
 
         with tempfile.TemporaryDirectory() as tmpdir:
             profile_dir = Path(tmpdir) / "profile"

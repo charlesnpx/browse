@@ -10,9 +10,8 @@ from browse.skills import bundle_dir, delegated_result, install_skills
 
 
 class SkillInstallTest(unittest.TestCase):
-    @mock.patch("browse.skills.shutil.which")
     @mock.patch("browse.skills.Path.home")
-    def test_install_skills_copies_claude_codex_and_agy_assets(self, mock_home, mock_which):
+    def test_install_skills_copies_claude_codex_and_agy_assets(self, mock_home):
         with tempfile.TemporaryDirectory() as tmpdir:
             home = Path(tmpdir) / "home"
             codex_home = Path(tmpdir) / "codex"
@@ -20,7 +19,6 @@ class SkillInstallTest(unittest.TestCase):
             codex_home.mkdir(parents=True, exist_ok=True)
 
             mock_home.return_value = home
-            mock_which.side_effect = lambda name: f"/usr/local/bin/{name}" if name in {"claude", "codex"} else None
 
             with mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False):
                 installed = install_skills()
@@ -65,6 +63,19 @@ class SkillInstallTest(unittest.TestCase):
                     [f["path"] for f in planned["targets"][target]["files"]],
                     [f["path"] for f in installed["targets"][target]["files"]],
                 )
+
+    def test_uninstall_lists_the_files_install_reported(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stage = str(Path(tmpdir) / "stage")
+            installed = delegated_result("install", perform=True, install_root=stage)
+            uninstalled = delegated_result("uninstall", perform=True, install_root=stage)
+            repeated = delegated_result("uninstall", perform=True, install_root=stage)
+            for target in ("claude", "codex", "agy"):
+                expected = [f["path"] for f in installed["targets"][target]["files"]]
+                self.assertEqual([f["path"] for f in uninstalled["targets"][target]["files"]], expected)
+                self.assertEqual([f["path"] for f in repeated["targets"][target]["files"]], expected)
+                for path in expected:
+                    self.assertFalse(Path(path).exists())
 
     def test_delegated_result_accepts_tools_target_without_files(self):
         result = delegated_result("plan", "tools")

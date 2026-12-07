@@ -45,7 +45,7 @@ class FakeLocator:
     def bounding_box(self):
         return {"x": 0, "y": 0, "width": 100, "height": 24}
 
-    def evaluate(self, script):
+    def evaluate(self, script, **_kwargs):
         if "elementFromPoint" in script:
             return False
         return {
@@ -255,6 +255,81 @@ class DaemonTest(unittest.TestCase):
 
         new_page.wait_for_timeout.assert_called_once_with(1)
 
+    def test_select_page_survives_status(self):
+        second = FakePage()
+        self.daemon.browser.contexts[0].pages.append(second)
+        self.daemon.refresh_pages()
+        self.daemon.handle("select-page", {"page_id": "page-1"})
+        self.daemon.handle("status", {})
+        self.assertEqual(self.daemon.selected_page_id, "page-1")
+
+    def test_page_ids_stay_unique_after_a_tab_closes(self):
+        context = self.daemon.browser.contexts[0]
+        second = FakePage()
+        context.pages.append(second)
+        self.daemon.refresh_pages()
+        context.pages.remove(self.page)
+        context.pages.append(FakePage())
+        self.daemon.refresh_pages()
+        ids = [managed.page_id for managed in self.daemon.pages.values()]
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_date_verify_parses_values_instead_of_matching_substrings(self):
+        from datetime import date
+
+        locator = mock.Mock()
+        with mock.patch.object(self.daemon, "_resolve_recipe", return_value=locator):
+            managed = next(iter(self.daemon.pages.values()))
+            locator.input_value.return_value = "2026-05-02"
+            self.assertFalse(self.daemon._verify_date_value(managed, "t", date(2026, 2, 20), "2026-02-20")["ok"])
+            locator.input_value.return_value = "4/5/2026"
+            self.assertTrue(self.daemon._verify_date_value(managed, "t", date(2026, 4, 5), "2026-04-05")["ok"])
+            locator.input_value.return_value = "2026"
+            self.assertIsNot(self.daemon._verify_date_value(managed, "t", date(2026, 4, 5), "2026-04-05")["ok"], True)
+
+    def _run_submit(self, scope_names, page_names=()):
+        clicked = []
+
+        class Button(FakeLocator):
+            def click(self):
+                clicked.append(self.name)
+
+        class Scope:
+            def __init__(self, names):
+                self.names = names
+                self.first = self
+
+            def get_by_role(self, role, name=None, exact=None):
+                matches = [n for n in self.names if name.search(n)]
+                button = Button(name=matches[0]) if matches else None
+
+                class Result:
+                    first = button
+
+                    def count(self):
+                        return len(matches)
+
+                return Result()
+
+        scope = Scope(scope_names)
+        self.page.locator = lambda _selector: scope
+        self.page.get_by_role = Scope(page_names).get_by_role
+        self.page.evaluate = lambda script, *args: "#dialog" if script == TOP_SCOPE_JS else FakePage.evaluate(self.page, script, *args)
+        response = self.daemon.handle("submit", {})
+        return response, clicked
+
+    def test_submit_prefers_exact_name_and_ignores_word_fragments(self):
+        _response, clicked = self._run_submit(["Book", "Save Draft", "Save"])
+        self.assertEqual(clicked, ["Save"])
+        _response, clicked = self._run_submit(["Book", "Save Draft"])
+        self.assertEqual(clicked, ["Save Draft"])
+        with self.assertRaisesRegex(DaemonProtocolError, "submit"):
+            self._run_submit(["Book"])
+
+    def test_submit_falls_back_to_page_when_scope_has_no_button(self):
+        _response, clicked = self._run_submit(["Edit"], page_names=["Save"])
+        self.assertEqual(clicked, ["Save"])
+
     def test_assert_version_detects_external_state_change(self):
         managed = next(iter(self.daemon.pages.values()))
         managed.last_signature = self.daemon._signature_for_page(managed)
@@ -460,7 +535,7 @@ class DaemonTest(unittest.TestCase):
             def bounding_box(self):
                 return {"x": 0, "y": 0, "width": 100, "height": 24}
 
-            def evaluate(self, script):
+            def evaluate(self, script, **_kwargs):
                 if "elementFromPoint" in script:
                     return False
                 return {"visible": True, "enabled": True, "expanded": None, "selected": None, "checked": None, "value": self._value, "text": self._value}
@@ -510,6 +585,73 @@ class DaemonTest(unittest.TestCase):
         self.assertFalse(verify[-1]["ok"])
         self.assertEqual(verify[-1]["expected"], "2026-04-30")
         self.assertEqual(verify[-1]["actual"], "1930-04-30")
+
+    def test_pick_date_looks_up_day_and_confirm_inside_the_picker(self):
+        managed = next(iter(self.daemon.pages.values()))
+        managed.last_signature = self.daemon._signature_for_page(managed)
+        self.daemon.target_registry[(managed.page_id, "date-input")] = LocatorRecipe(
+            target_id="date-input",
+            page_id=managed.page_id,
+            scope_id="page",
+            scope_label="page",
+            scope_selector=None,
+            selector="#date-input",
+            role="textbox",
+            name="Status Date",
+            text="",
+            index=1,
+        )
+        date_input = mock.MagicMock()
+        date_input.input_value.return_value = "2026-04-30"
+        picker = mock.MagicMock()
+        picker.first = picker
+        self.page.picker_view_response = {"ok": True, "view": "day", "cells": 35, "selector": "#pop"}
+
+        with mock.patch.object(self.daemon, "_resolve_recipe", return_value=date_input), \
+                mock.patch.object(self.daemon, "_ensure_actionable", return_value=({}, None)), \
+                mock.patch.object(self.page, "locator", create=True, return_value=picker) as page_locator, \
+                mock.patch.object(self.page, "get_by_role", create=True) as page_get_by_role:
+            self.daemon.handle("pick-date", {"target_id": "date-input", "iso_date": "2026-04-30"})
+
+        page_locator.assert_any_call("#pop")
+        page_get_by_role.assert_not_called()
+        roles = [c.args[0] for c in picker.get_by_role.call_args_list]
+        self.assertIn("gridcell", roles)
+        confirm = [c for c in picker.get_by_role.call_args_list if c.args[0] == "button" and hasattr(c.kwargs.get("name"), "search")]
+        self.assertTrue(confirm)
+        self.assertTrue(confirm[0].kwargs["name"].search("Ok"))
+        self.assertFalse(confirm[0].kwargs["name"].search("Book"))
+
+
+class EnsureDaemonRunningTest(unittest.TestCase):
+    def test_busy_daemon_is_not_replaced(self):
+        from browse import daemon as daemon_module
+        from browse.protocol import DaemonClientError
+
+        with mock.patch("browse.protocol.send_request", side_effect=DaemonClientError("timed out")), \
+                mock.patch.object(daemon_module, "launch_daemon_process") as launch:
+            with self.assertRaises(DaemonClientError):
+                daemon_module.ensure_daemon_running(9222)
+        launch.assert_not_called()
+
+    def test_missing_daemon_is_launched(self):
+        from browse import daemon as daemon_module
+        from browse.protocol import DaemonNotRunningError
+
+        responses = [DaemonNotRunningError("no socket"), {"ok": True, "command": "status"}]
+
+        def fake_send(*_args, **_kwargs):
+            item = responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with mock.patch("browse.protocol.send_request", side_effect=fake_send), \
+                mock.patch.object(daemon_module, "launch_daemon_process", return_value=mock.Mock(pid=5)) as launch, \
+                mock.patch.object(daemon_module, "wait_for_daemon"):
+            response = daemon_module.ensure_daemon_running(9222)
+        launch.assert_called_once()
+        self.assertEqual(response["started_pid"], 5)
 
 
 class FrameworkPluginTest(unittest.TestCase):

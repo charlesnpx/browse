@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-import socket
+import re
 import subprocess
 import sys
 import time
@@ -14,7 +14,6 @@ DEFAULT_PORT = 9222
 DEFAULT_VIEWPORT = {"width": 1440, "height": 900}
 DEFAULT_PROFILE_DIR = Path.home() / ".browse" / "chrome-profile"
 DEFAULT_CDP_HOST = "127.0.0.1"
-LOG_SUFFIX = ".log"
 BROWSER_CANDIDATES = [
     Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
     Path("/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
@@ -36,31 +35,6 @@ class BrowserLaunchConfig:
     @property
     def cdp_url(self) -> str:
         return f"http://{DEFAULT_CDP_HOST}:{self.port}"
-
-
-@dataclass(frozen=True)
-class BrowserLaunchResult:
-    executable: Path
-    port: int
-    profile_dir: Path
-    process_id: int | None
-
-    @property
-    def cdp_url(self) -> str:
-        return f"http://{DEFAULT_CDP_HOST}:{self.port}"
-
-
-@dataclass(frozen=True)
-class SnapshotArtifactPaths:
-    screenshot_path: Path
-    log_path: Path
-
-
-@dataclass(frozen=True)
-class PreparedPage:
-    context: object
-    page: object
-    owns_context: bool
 
 
 def ensure_playwright_importable() -> None:
@@ -102,62 +76,55 @@ def verify_browser_runtime(*, install_bundled_chromium: bool = False) -> Path | 
         return None
 
 
-def build_snapshot_paths(output: str | Path) -> SnapshotArtifactPaths:
-    screenshot_path = Path(output).expanduser().resolve()
-    return SnapshotArtifactPaths(
-        screenshot_path=screenshot_path,
-        log_path=Path(f"{screenshot_path}{LOG_SUFFIX}"),
-    )
-
-
-def is_port_open(port: int, host: str = DEFAULT_CDP_HOST, timeout: float = 0.25) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout)
-        return sock.connect_ex((host, port)) == 0
-
-
 def find_chrome_pids_using_profile(profile_dir: Path) -> list[int]:
-    """Find all Chrome processes related to the browse profile, including helpers.
+    """Find Chrome processes started with this exact profile, plus their descendants.
 
-    The parent Chrome process carries `--user-data-dir=<path>` in its argv, but
-    its helper / GPU / crashpad child processes do not — they only show their
-    own argv. We match the parent by user-data-dir, then sweep for any process
-    whose binary path lives under the same Playwright Chromium install root
-    (e.g. `~/Library/Caches/ms-playwright/chromium-*/...`). That catches the
-    helpers without dragging in the user's daily Chrome.
+    Helper processes do not carry `--user-data-dir` in their argv, so they are
+    found by walking the process tree down from the matching parents.
     """
-    profile_str = str(profile_dir)
-    pids: set[int] = set()
+    rows = _list_processes()
+    pattern = profile_arg_pattern(profile_dir)
+    roots = {pid for pid, _ppid, args in rows if pattern.search(args)}
+    children: dict[int, list[int]] = {}
+    for pid, ppid, _args in rows:
+        children.setdefault(ppid, []).append(pid)
+    found: set[int] = set()
+    stack = list(roots)
+    while stack:
+        pid = stack.pop()
+        if pid in found:
+            continue
+        found.add(pid)
+        stack.extend(children.get(pid, []))
+    return sorted(found)
 
-    def _run_pgrep(pattern: str) -> list[int]:
+
+def profile_arg_pattern(profile_dir: Path) -> re.Pattern[str]:
+    return re.compile(r"--user-data-dir=" + re.escape(str(profile_dir)) + r"/?(?=\s|$)")
+
+
+def _list_processes() -> list[tuple[int, int, str]]:
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,args="],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        )
+    except Exception:
+        return []
+    rows: list[tuple[int, int, str]] = []
+    for line in (getattr(result, "stdout", "") or "").splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 2:
+            continue
         try:
-            result = subprocess.run(
-                ["pgrep", "-af", pattern],
-                check=False,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=2.0,
-            )
-        except Exception:
-            return []
-        stdout = getattr(result, "stdout", "") or ""
-        out: list[int] = []
-        for line in stdout.splitlines():
-            parts = line.strip().split(None, 1)
-            if not parts:
-                continue
-            try:
-                out.append(int(parts[0]))
-            except ValueError:
-                continue
-        return out
-
-    pids.update(_run_pgrep(f"user-data-dir={profile_str}"))
-    # Sweep for Playwright-managed Chromium processes (parent + helpers).
-    pids.update(_run_pgrep("ms-playwright/chromium-.*Google Chrome for Testing"))
-    pids.update(_run_pgrep("ms-playwright/chromium-.*chrome_crashpad_handler"))
-    return sorted(pids)
+            rows.append((int(parts[0]), int(parts[1]), parts[2] if len(parts) > 2 else ""))
+        except ValueError:
+            continue
+    return rows
 
 
 def profile_dir_status(profile_dir: Path) -> dict[str, object]:
@@ -197,27 +164,6 @@ class _PersistentContextHandle:
         self.close()
         return False
 
-    def wait_until_closed(self) -> None:
-        closed_event = {"flag": False}
-
-        def _on_close(_ctx) -> None:
-            closed_event["flag"] = True
-
-        try:
-            self.context.on("close", _on_close)
-        except Exception:
-            pass
-
-        try:
-            while not closed_event["flag"]:
-                try:
-                    _ = self.context.pages
-                except Exception:
-                    break
-                time.sleep(0.5)
-        finally:
-            pass
-
     def close(self) -> None:
         if self._closed:
             return
@@ -241,9 +187,19 @@ class _PersistentBrowserAdapter:
 
     def __init__(self, context: object):
         self._context = context
+        self._closed = False
+        try:
+            context.on("close", self._mark_closed)
+        except Exception:
+            pass
+
+    def _mark_closed(self, *_args: object) -> None:
+        self._closed = True
 
     @property
     def contexts(self) -> list[object]:
+        if self._closed:
+            return []
         try:
             _ = self._context.pages  # raises if context is closed
             return [self._context]
@@ -372,6 +328,7 @@ def run_chrome_supervisor(config: BrowserLaunchConfig) -> None:
         attached_manager=handle,
         attached_browser=adapter,
     )
+    daemon.watch_browser = True
 
     closed_event = {"flag": False}
 
@@ -404,6 +361,12 @@ def cleanup_browse_chrome_processes(profile_dir: Path) -> dict[str, object]:
     pids = find_chrome_pids_using_profile(profile_dir)
     terminated: list[int] = []
     failed: list[dict[str, object]] = []
+    tracked = set(pids)
+
+    def alive() -> list[int]:
+        running = {pid for pid, _ppid, _args in _list_processes()}
+        tracked.update(find_chrome_pids_using_profile(profile_dir))
+        return sorted(tracked & running)
 
     for pid in pids:
         try:
@@ -417,11 +380,11 @@ def cleanup_browse_chrome_processes(profile_dir: Path) -> dict[str, object]:
     if terminated:
         deadline = time.time() + 3.0
         while time.time() < deadline:
-            if not find_chrome_pids_using_profile(profile_dir):
+            if not alive():
                 break
             time.sleep(0.2)
 
-    remaining = find_chrome_pids_using_profile(profile_dir)
+    remaining = alive()
     for pid in remaining:
         try:
             os.kill(pid, _signal.SIGKILL)
@@ -430,7 +393,7 @@ def cleanup_browse_chrome_processes(profile_dir: Path) -> dict[str, object]:
         except PermissionError as exc:
             failed.append({"pid": pid, "error": str(exc)})
 
-    final = find_chrome_pids_using_profile(profile_dir)
+    final = alive()
     return {
         "profile_dir": str(profile_dir),
         "terminated_pids": terminated,
@@ -469,90 +432,6 @@ def connect_over_cdp(
         ) from exc
 
     return manager, browser
-
-
-def prepare_page(browser, url: str) -> PreparedPage:
-    owns_context = not browser.contexts
-    context = browser.contexts[0] if browser.contexts else browser.new_context(viewport=DEFAULT_VIEWPORT)
-    page = context.new_page()
-    page.set_viewport_size(DEFAULT_VIEWPORT)
-    page.goto(url, wait_until="networkidle")
-    return PreparedPage(context=context, page=page, owns_context=owns_context)
-
-
-def cleanup_prepared_page(prepared_page: PreparedPage) -> None:
-    if prepared_page.owns_context:
-        prepared_page.context.close()
-    else:
-        prepared_page.page.close()
-
-
-def open_page(url: str, port: int) -> str:
-    manager, browser = connect_over_cdp(port)
-    try:
-        prepared_page = prepare_page(browser, url)
-        return prepared_page.page.url
-    finally:
-        manager.__exit__(None, None, None)
-
-
-def _log_event(log_lines: list[str], kind: str, message: str) -> None:
-    log_lines.append(f"[{kind}] {message}")
-
-
-def run_snapshot(url: str, output: str | Path, actions: list[tuple[str, object]], port: int, full_page: bool) -> SnapshotArtifactPaths:
-    artifact_paths = build_snapshot_paths(output)
-    artifact_paths.screenshot_path.parent.mkdir(parents=True, exist_ok=True)
-    log_lines: list[str] = [f"[info] URL: {url}", f"[info] Output: {artifact_paths.screenshot_path}"]
-
-    manager, browser = connect_over_cdp(port)
-    prepared_page = None
-    try:
-        _log_event(log_lines, "step", f"0. goto {url}")
-        prepared_page = prepare_page(browser, url)
-        page = prepared_page.page
-
-        page.on("console", lambda msg: _log_event(log_lines, f"console:{msg.type}", msg.text))
-        page.on("pageerror", lambda exc: _log_event(log_lines, "pageerror", str(exc)))
-        page.on(
-            "requestfailed",
-            lambda request: _log_event(
-                log_lines,
-                "requestfailed",
-                f"{request.method} {request.url} -> {request.failure or 'unknown error'}",
-            ),
-        )
-
-        for index, (action_name, payload) in enumerate(actions, start=1):
-            _log_event(log_lines, "step", f"{index}. {action_name} {payload}")
-            try:
-                if action_name == "wait-for":
-                    page.wait_for_selector(str(payload))
-                elif action_name == "click":
-                    page.locator(str(payload)).click()
-                elif action_name == "fill":
-                    selector, value = payload
-                    page.locator(str(selector)).fill(str(value))
-                elif action_name == "sleep-ms":
-                    page.wait_for_timeout(int(payload))
-                else:  # pragma: no cover - parser constrains action names
-                    raise BrowseError(f"Unsupported action: {action_name}")
-            except Exception as exc:
-                _log_event(log_lines, "error", f"Step {index} failed: {exc}")
-                raise BrowseError(f"Snapshot action failed at step {index}: {action_name} {payload}") from exc
-
-        page.screenshot(path=str(artifact_paths.screenshot_path), full_page=full_page)
-        _log_event(log_lines, "info", f"Wrote screenshot to {artifact_paths.screenshot_path}")
-    except Exception:
-        artifact_paths.log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
-        raise
-    else:
-        artifact_paths.log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
-        return artifact_paths
-    finally:
-        if prepared_page is not None:
-            cleanup_prepared_page(prepared_page)
-        manager.__exit__(None, None, None)
 
 
 def install_playwright_chromium() -> None:
