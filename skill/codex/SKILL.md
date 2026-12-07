@@ -39,6 +39,24 @@ Use this skill only for explicit browser verification.
 - To shut down: `browse session stop` (graceful) or `browse chrome --cleanup` (force-kill any browse-profile Chrome processes).
 - If a composite fails, inspect its trace and drop down to primitives at the failed step.
 - If the configured base URL is missing or outdated, instruct the user to run `browse config`.
+- A response with `"ok": false` makes the CLI exit with code 1.
+- `browse select-page <page_id>` stays selected for later commands until that tab closes.
+
+## Network routes
+
+Use `browse route` to test error and loading states without changing server code:
+
+```bash
+browse route add "**/reports/*/scorecard" --status 500 --body '{"error":"boom"}'
+browse route add "**/api/slow" --abort --abort-code timedout --times 1
+browse route list
+browse route clear
+```
+
+- Defaults: `--status 500`, empty `--body`, `--content-type application/json`. `--abort` ignores those.
+- The glob matches the full URL including the query string. Add `*` at the end if the request has a query string.
+- Only requests made after `route add` are affected. Reload or repeat the action, then confirm `hits` is above 0 in `browse route list`. Each hit also appears in `browse console` with type `route`.
+- Run `browse route clear` when done. Routes last until cleared or the daemon stops.
 
 ## Native MUI Select fallback
 
