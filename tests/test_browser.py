@@ -8,7 +8,6 @@ from unittest import mock
 from browse.browser import (
     BrowserLaunchConfig,
     BrowseError,
-    build_snapshot_paths,
     cleanup_browse_chrome_processes,
     connect_over_cdp,
     launch_persistent_context_handle,
@@ -30,12 +29,6 @@ class BrowserHelpersTest(unittest.TestCase):
         ]
         with mock.patch("browse.browser._list_processes", return_value=rows):
             self.assertEqual(find_chrome_pids_using_profile(Path("/tmp/profile")), [10, 11, 12])
-
-    def test_build_snapshot_paths_appends_log_suffix(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            artifacts = build_snapshot_paths(Path(tmpdir) / "page.png")
-            self.assertTrue(str(artifacts.screenshot_path).endswith("page.png"))
-            self.assertEqual(str(artifacts.log_path), f"{artifacts.screenshot_path}.log")
 
     @mock.patch("browse.browser.BROWSER_CANDIDATES", [Path("/missing/browser")])
     def test_resolve_browser_binary_raises_friendly_error(self):

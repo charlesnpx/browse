@@ -5,16 +5,11 @@ import json
 import os
 import shutil
 import sys
-import tomllib
-from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import Any, Literal
 
+from browse import __version__
 
-NO_SUPPORTED_CLIS_MESSAGE = (
-    "  No supported CLIs found (claude, codex, agy).\n"
-    "  Install Claude Code, Codex CLI, or Antigravity CLI first."
-)
 
 Target = Literal["claude", "codex", "agy", "tools", "all"]
 Operation = Literal["plan", "install", "uninstall"]
@@ -22,17 +17,6 @@ Operation = Literal["plan", "install", "uninstall"]
 
 def bundle_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "skill"
-
-
-def _version() -> str:
-    try:
-        return importlib_metadata.version("browse")
-    except importlib_metadata.PackageNotFoundError:
-        pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
-        try:
-            return tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
-        except Exception:
-            return "0.0.0"
 
 
 def _sha256(path: Path) -> str:
@@ -97,6 +81,24 @@ def _records_for_dst(dst: Path, include_hash: bool) -> list[dict[str, str]]:
     return [_record_file(dst, include_hash)]
 
 
+def _planned_records(src: Path, dst: Path) -> list[dict[str, str]]:
+    if src.is_dir():
+        return [
+            {"path": str((dst / p.relative_to(src)).expanduser().resolve())}
+            for p in sorted(x for x in src.rglob("*") if x.is_file())
+        ]
+    return [{"path": str(dst.expanduser().resolve())}]
+
+
+def _uninstall_records(src: Path, dst: Path) -> list[dict[str, str]]:
+    dst = dst.expanduser()
+    if dst.is_symlink():
+        return [{"path": str(dst.parent.resolve() / dst.name)}]
+    if not dst.exists():
+        return _planned_records(src, dst)
+    return _records_for_dst(dst, include_hash=False)
+
+
 def delegated_result(
     operation: Operation,
     target: Target = "all",
@@ -107,7 +109,7 @@ def delegated_result(
     result: dict[str, Any] = {
         "schema": 1,
         "name": "browse",
-        "version": _version(),
+        "version": __version__,
         "operation": operation,
         "kind": "delegated",
         "targets": {},
@@ -119,25 +121,22 @@ def delegated_result(
 
     specs = _target_specs(target, install_root)
     for target_name, pairs in specs.items():
-        if operation == "install" and perform:
-            for src, dst in pairs:
-                _copy_path(src, dst)
-        elif operation == "uninstall" and perform:
-            for _src, dst in pairs:
-                _remove_path(dst)
-
         files: list[dict[str, str]] = []
-        for src, dst in pairs:
-            if operation == "plan":
-                if src.is_dir():
-                    for p in sorted(x for x in src.rglob("*") if x.is_file()):
-                        files.append({"path": str((dst / p.relative_to(src)).expanduser().resolve())})
-                else:
-                    files.append({"path": str(dst.expanduser().resolve())})
-            elif operation == "install":
+        if operation == "uninstall":
+            for src, dst in pairs:
+                files.extend(_uninstall_records(src, dst))
+            if perform:
+                for _src, dst in pairs:
+                    _remove_path(dst)
+        elif operation == "install":
+            if perform:
+                for src, dst in pairs:
+                    _copy_path(src, dst)
+            for _src, dst in pairs:
                 files.extend(_records_for_dst(dst, include_hash=True))
-            else:
-                files.append({"path": str(dst.expanduser().resolve())})
+        else:
+            for src, dst in pairs:
+                files.extend(_planned_records(src, dst))
         result["targets"][target_name] = {"files": files}
     return result
 

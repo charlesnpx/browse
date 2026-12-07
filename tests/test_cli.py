@@ -139,11 +139,6 @@ class CliParsingTest(unittest.TestCase):
             self.assertTrue((stage / ".gemini" / "config" / "skills" / "browse" / "SKILL.md").exists())
             self.assertFalse((home / ".gemini").exists())
 
-    @mock.patch("browse.cli.install_skills", return_value=[])
-    def test_install_skills_uses_friendly_no_cli_message(self, _mock_install_skills):
-        result = cli.cmd_install_skills(None)
-        self.assertEqual(result.message, cli.NO_SUPPORTED_CLIS_MESSAGE)
-
     @mock.patch("browse.cli.save_config")
     @mock.patch("browse.cli.prompt_for_config")
     @mock.patch("browse.cli.load_config")

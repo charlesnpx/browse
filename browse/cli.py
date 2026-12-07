@@ -27,7 +27,7 @@ from browse.config import (
 )
 from browse.daemon import DEFAULT_IDLE_TIMEOUT_SECONDS, ROUTE_ABORT_CODES, ensure_daemon_running
 from browse.protocol import DaemonClientError, send_request
-from browse.skills import NO_SUPPORTED_CLIS_MESSAGE, install_skills, run_install_contract
+from browse.skills import install_skills, run_install_contract
 
 
 @dataclass(frozen=True)
@@ -265,9 +265,6 @@ def cmd_install_skills(args) -> CommandResult:
         installed = install_skills(target=target, install_root=install_root)
     else:
         installed = install_skills() if target == "all" else install_skills(target=target)
-    if not installed:
-        return CommandResult(exit_code=0, message=NO_SUPPORTED_CLIS_MESSAGE)
-
     lines = ["Installed skill assets:"]
     lines.extend(f"  {item}" for item in installed)
     return CommandResult(exit_code=0, message="\n".join(lines))
