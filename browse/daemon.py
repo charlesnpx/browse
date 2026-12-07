@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -88,16 +89,46 @@ SCOPE_HELPERS_JS = r"""
     segments.unshift('body');
     return segments.join(' > ');
   };
-  const zIndexOf = (el) => parseInt(getComputedStyle(el).zIndex || '0', 10) || 0;
-  // Higher z-index first. On a tie, an ancestor sorts before its descendants;
-  // otherwise the later DOM node (usually a later portal) sorts first.
-  const compareScopes = (a, b) => {
-    const dz = zIndexOf(b) - zIndexOf(a);
-    if (dz) return dz;
-    if (a === b) return 0;
+  // Elements from the root down that set a z-index and create a stacking context.
+  const stackingChain = (el) => {
+    const chain = [];
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.zIndex === 'auto') continue;
+      const z = parseInt(style.zIndex, 10);
+      if (Number.isNaN(z)) continue;
+      const parentDisplay = node.parentElement ? getComputedStyle(node.parentElement).display : '';
+      if (style.position !== 'static' || /flex|grid/.test(parentDisplay)) chain.push({ el: node, z });
+    }
+    return chain.reverse();
+  };
+  const zIndexOf = (el) => {
+    const chain = stackingChain(el);
+    return chain.length ? chain[0].z : 0;
+  };
+  const domOrder = (a, b) => {
     if (a.contains(b)) return -1;
     if (b.contains(a)) return 1;
     return (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? 1 : -1;
+  };
+  // Compare stacking contexts from the root down. Higher z-index first. On a
+  // tie, an ancestor sorts before its descendants; otherwise the later DOM node
+  // (usually a later portal) sorts first.
+  const compareScopes = (a, b) => {
+    if (a === b) return 0;
+    const ca = stackingChain(a);
+    const cb = stackingChain(b);
+    for (let i = 0; i < Math.max(ca.length, cb.length); i++) {
+      const sa = ca[i];
+      const sb = cb[i];
+      if (sa && sb && sa.el === sb.el) continue;
+      const dz = (sb ? sb.z : 0) - (sa ? sa.z : 0);
+      if (dz) return dz;
+      const na = sa ? sa.el : a;
+      const nb = sb ? sb.el : b;
+      if (na !== nb) return domOrder(na, nb);
+    }
+    return domOrder(a, b);
   };
   const topmostOf = (nodes) => nodes.reduce((top, n) => (top === null || compareScopes(n, top) < 0 ? n : top), null);
 """
@@ -211,10 +242,10 @@ INSPECT_JS = r"""
       };
     });
 
-  const ownerScope = (el) => {
+  const ancestorScopes = (el) => scopeNodes.filter((scope) => scope.el !== el && scope.el.contains(el));
+  const ownerScope = (ancestors) => {
     let owner = null;
-    for (const scope of scopeNodes) {
-      if (scope.el === el || !scope.el.contains(el)) continue;
+    for (const scope of ancestors) {
       if (owner === null || owner.el.contains(scope.el)) owner = scope;
     }
     return owner;
@@ -234,7 +265,8 @@ INSPECT_JS = r"""
 
   const items = uniqueNodes.slice(0, MAX_ITEMS).map((el) => {
     const rect = el.getBoundingClientRect();
-    const scope = ownerScope(el);
+    const ancestors = ancestorScopes(el);
+    const scope = ownerScope(ancestors);
     const role = implicitRole(el) || el.getAttribute('role') || 'generic';
     const name = accessibleName(el);
     const text = textOf(el);
@@ -243,6 +275,7 @@ INSPECT_JS = r"""
     return {
       selector: cssPath(el),
       scopeId: scope ? scope.id : 'page',
+      ancestorScopeIds: ancestors.map((s) => s.id).concat(['page']),
       scopeLabel: scope ? scope.label : 'page',
       role,
       name,
@@ -347,12 +380,17 @@ PICKER_VIEW_JS = r"""
   const rootSelector = baseRoots.concat(extraRoots).join(',');
   let popover = topmostOf(Array.from(document.querySelectorAll(rootSelector)).filter((el) => isVisible(el)));
   if (!popover) return { ok: false, reason: 'no-popover' };
+  const visibleGrid = (el) => Array.from(el.querySelectorAll('[role="grid"]')).find((g) => isVisible(g)) || null;
   const innerWithGrid = Array.from(popover.querySelectorAll(rootSelector))
-    .filter((el) => isVisible(el) && el.querySelector('[role="grid"]'))
-    .pop();
+    .filter((el) => isVisible(el) && visibleGrid(el))
+    .reduce((best, el) => {
+      if (!best || best.contains(el)) return el;
+      if (el.contains(best)) return best;
+      return compareScopes(el, best) < 0 ? el : best;
+    }, null);
   if (innerWithGrid) popover = innerWithGrid;
   const selector = cssPath(popover);
-  const grid = popover.querySelector('[role="grid"]');
+  const grid = visibleGrid(popover);
   if (grid) {
     const cells = Array.from(grid.querySelectorAll('[role="gridcell"]'));
     if (!cells.length) return { selector, ok: false, view: 'unknown', reason: 'empty-grid' };
@@ -361,12 +399,12 @@ PICKER_VIEW_JS = r"""
     return { selector, ok: firstRow.length === 7, view: firstRow.length === 7 ? 'day' : 'unknown', cells: cells.length, columns: firstRow.length };
   }
   if (yearViews.length && popover.querySelector(yearViews.join(','))) {
-    return { ok: false, view: 'year', reason: 'year-only-picker' };
+    return { selector, ok: false, view: 'year', reason: 'year-only-picker' };
   }
   if (monthViews.length && popover.querySelector(monthViews.join(','))) {
-    return { ok: false, view: 'month', reason: 'month-only-picker' };
+    return { selector, ok: false, view: 'month', reason: 'month-only-picker' };
   }
-  return { ok: false, view: 'unknown', reason: 'no-grid' };
+  return { selector, ok: false, view: 'unknown', reason: 'no-grid' };
 }
 """
 
@@ -765,8 +803,12 @@ class BrowseDaemon:
                 groups[scope["id"]] = {"scope_id": scope["id"], "label": scope["label"], "items": []}
             for item in snapshot.get("items", []):
                 scope_id = item.get("scopeId") or "page"
-                key = (scope_id, item.get("role") or "", item.get("name") or item.get("text") or item.get("selector"))
-                scope_counts[key] = scope_counts.get(key, 0) + 1
+                role_key = item.get("role") or ""
+                name_key = item.get("name") or item.get("text") or item.get("selector")
+                for ancestor_id in item.get("ancestorScopeIds") or [scope_id]:
+                    ancestor_key = (ancestor_id, role_key, name_key)
+                    scope_counts[ancestor_key] = scope_counts.get(ancestor_key, 0) + 1
+                key = (scope_id, role_key, name_key)
                 target_id = uuid.uuid4().hex[:10]
                 scope_label = item.get("scopeLabel") or groups.get(scope_id, {"label": "page"})["label"]
                 scope_selector = None
@@ -787,6 +829,7 @@ class BrowseDaemon:
                 )
                 self.target_registry[(managed.page_id, target_id)] = recipe
                 item_payload = dict(item)
+                item_payload.pop("ancestorScopeIds", None)
                 item_payload["target_id"] = target_id
                 groups.setdefault(scope_id, {"scope_id": scope_id, "label": scope_label, "items": []})["items"].append(item_payload)
             ordered_groups = []
@@ -1202,7 +1245,7 @@ class BrowseDaemon:
             steps.append({"step": "pick-day", "ok": True, "day": day_name})
 
             current_step = "confirm"
-            ok_button = picker.get_by_role("button", name="OK", exact=True)
+            ok_button = picker.get_by_role("button", name=re.compile(r"^\s*ok\s*$", re.IGNORECASE))
             if ok_button.count():
                 ok_button.first.click()
                 steps.append({"step": "confirm", "ok": True})

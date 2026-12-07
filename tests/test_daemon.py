@@ -511,6 +511,42 @@ class DaemonTest(unittest.TestCase):
         self.assertEqual(verify[-1]["expected"], "2026-04-30")
         self.assertEqual(verify[-1]["actual"], "1930-04-30")
 
+    def test_pick_date_looks_up_day_and_confirm_inside_the_picker(self):
+        managed = next(iter(self.daemon.pages.values()))
+        managed.last_signature = self.daemon._signature_for_page(managed)
+        self.daemon.target_registry[(managed.page_id, "date-input")] = LocatorRecipe(
+            target_id="date-input",
+            page_id=managed.page_id,
+            scope_id="page",
+            scope_label="page",
+            scope_selector=None,
+            selector="#date-input",
+            role="textbox",
+            name="Status Date",
+            text="",
+            index=1,
+        )
+        date_input = mock.MagicMock()
+        date_input.input_value.return_value = "2026-04-30"
+        picker = mock.MagicMock()
+        picker.first = picker
+        self.page.picker_view_response = {"ok": True, "view": "day", "cells": 35, "selector": "#pop"}
+
+        with mock.patch.object(self.daemon, "_resolve_recipe", return_value=date_input), \
+                mock.patch.object(self.daemon, "_ensure_actionable", return_value=({}, None)), \
+                mock.patch.object(self.page, "locator", create=True, return_value=picker) as page_locator, \
+                mock.patch.object(self.page, "get_by_role", create=True) as page_get_by_role:
+            self.daemon.handle("pick-date", {"target_id": "date-input", "iso_date": "2026-04-30"})
+
+        page_locator.assert_any_call("#pop")
+        page_get_by_role.assert_not_called()
+        roles = [c.args[0] for c in picker.get_by_role.call_args_list]
+        self.assertIn("gridcell", roles)
+        confirm = [c for c in picker.get_by_role.call_args_list if c.args[0] == "button" and hasattr(c.kwargs.get("name"), "search")]
+        self.assertTrue(confirm)
+        self.assertTrue(confirm[0].kwargs["name"].search("Ok"))
+        self.assertFalse(confirm[0].kwargs["name"].search("Book"))
+
 
 class FrameworkPluginTest(unittest.TestCase):
     def test_framework_config_aggregates_registered_plugin_hints(self):
