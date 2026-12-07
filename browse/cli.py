@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from browse import __version__
 from browse.browser import (
     BrowserLaunchConfig,
     BrowseError,
@@ -52,6 +53,7 @@ class JsonCommandParser(argparse.ArgumentParser):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = JsonCommandParser(prog="browse", description="Browser automation CLI for UI verification")
+    parser.add_argument("--version", action="version", version=f"browse {__version__}")
     parser.set_defaults(handler=cmd_help)
     subparsers = parser.add_subparsers(dest="command")
 

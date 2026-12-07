@@ -23,6 +23,7 @@ pipx install ~/WebstormProjects/browse
 Then run:
 
 ```bash
+browse --version
 browse init
 ```
 
@@ -76,6 +77,7 @@ browse session stop
 ```
 
 - `browse chrome` without `--background` runs the supervisor in the foreground until you close the window or press Ctrl+C. The supervisor also exits when you close Chrome.
+- `browse --version` prints the installed version, for example `browse 0.4.2`.
 - `browse chrome --status` prints profile diagnostics: cookie file size and time, and the Chrome processes using the profile.
 - `browse chrome --cleanup` stops Chrome processes that were started with this exact profile, and their helper processes. It does not touch other Chrome or Playwright browsers.
 
@@ -210,7 +212,7 @@ The daemon may still be running the action. Set `BROWSE_TIMEOUT=120` or higher. 
 
 ### New command not found after an upgrade
 
-A supervisor that was started before the upgrade still runs the old code. Run `browse session stop`, then start it again.
+A supervisor that was started before the upgrade still runs the old code. From 0.4.1, commands detect this and fail with a message that gives both versions. Run `browse session stop`, then start it again with `browse chrome --background`. Use `browse --version` to see the installed version.
 
 ### Invalid or missing config
 
