@@ -25,7 +25,14 @@ from browse.config import (
     prompt_for_config,
     save_config,
 )
-from browse.daemon import DEFAULT_IDLE_TIMEOUT_SECONDS, ROUTE_ABORT_CODES, ensure_daemon_running
+from browse.daemon import (
+    DEFAULT_IDLE_TIMEOUT_SECONDS,
+    ROUTE_ABORT_CODES,
+    check_daemon_version,
+    child_python_command,
+    child_python_env,
+    ensure_daemon_running,
+)
 from browse.protocol import DaemonClientError, send_request
 from browse.skills import install_skills, run_install_contract
 
@@ -351,7 +358,6 @@ def _spawn_chrome_supervisor_detached(config: BrowserLaunchConfig) -> CommandRes
     already running on this port, no new supervisor is spawned — that's already
     a healthy state.
     """
-    import os
     import subprocess
     import time
 
@@ -359,7 +365,7 @@ def _spawn_chrome_supervisor_detached(config: BrowserLaunchConfig) -> CommandRes
 
     # Already running?
     try:
-        send_request(config.port, "status", {}, timeout=2.0)
+        check_daemon_version(send_request(config.port, "status", {}, timeout=2.0), config.port)
         return CommandResult(
             exit_code=0,
             data={
@@ -385,21 +391,19 @@ def _spawn_chrome_supervisor_detached(config: BrowserLaunchConfig) -> CommandRes
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "ab") as log_file:
         process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
+            child_python_command(
                 "browse.cli",
                 "chrome",
                 "--port",
                 str(config.port),
                 "--profile-dir",
                 str(config.profile_dir),
-            ],
+            ),
             stdout=log_file,
             stderr=log_file,
             stdin=subprocess.DEVNULL,
             start_new_session=True,
-            env=os.environ.copy(),
+            env=child_python_env(),
         )
 
     deadline = time.time() + 30.0

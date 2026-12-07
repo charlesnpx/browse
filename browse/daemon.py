@@ -22,6 +22,7 @@ from browse.browser import (
     BrowserLaunchConfig,
     connect_over_cdp,
 )
+from browse import __version__
 from browse.frameworks import framework_config
 from browse.protocol import DaemonResponse, json_safe, session_socket_path
 
@@ -784,6 +785,7 @@ class BrowseDaemon:
                 managed,
                 payload={
                     "pid": self.pid,
+                    "version": __version__,
                     "port": self.port,
                     "socket_path": str(self.socket_path),
                     "selected_page_id": self.selected_page_id,
@@ -1450,24 +1452,35 @@ class BrowseDaemonServer:
         return b"".join(chunks).decode("utf-8").splitlines()[0]
 
 
+def child_python_command(module: str, *args: str) -> list[str]:
+    return [sys.executable, "-P", "-m", module, *args]
+
+
+def child_python_env() -> dict[str, str]:
+    env = os.environ.copy()
+    package_root = str(Path(__file__).resolve().parent.parent)
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = package_root if not existing else os.pathsep.join([package_root, existing])
+    return env
+
+
 def launch_daemon_process(port: int, idle_timeout_seconds: int = DEFAULT_IDLE_TIMEOUT_SECONDS) -> subprocess.Popen[Any]:
     socket_path = session_socket_path(port)
     if socket_path.exists():
         socket_path.unlink()
     return subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
+        child_python_command(
             "browse.daemon",
             "serve",
             "--port",
             str(port),
             "--idle-timeout-seconds",
             str(idle_timeout_seconds),
-        ],
+        ),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
+        env=child_python_env(),
     )
 
 
@@ -1491,11 +1504,23 @@ def wait_for_daemon(port: int, timeout_seconds: float = 5.0, process: subprocess
     raise BrowseError(f"The browse session did not become ready on port {port}: {last_error}")
 
 
+def check_daemon_version(response: dict[str, Any], port: int) -> dict[str, Any]:
+    daemon_version = response.get("version")
+    if response.get("ok") and daemon_version != __version__:
+        stop_cmd = "browse session stop" if port == DEFAULT_PORT else f"browse session stop --port {port}"
+        raise BrowseError(
+            f"The browse daemon on port {port} is version {daemon_version or 'unknown'}, "
+            f"but this CLI is version {__version__}. Run `{stop_cmd}`, "
+            "then start it again with `browse chrome --background`."
+        )
+    return response
+
+
 def ensure_daemon_running(port: int, idle_timeout_seconds: int = DEFAULT_IDLE_TIMEOUT_SECONDS) -> dict[str, Any]:
     from browse.protocol import DaemonNotRunningError, send_request
 
     try:
-        return send_request(port, "status", {})
+        return check_daemon_version(send_request(port, "status", {}), port)
     except DaemonNotRunningError:
         # Only a missing or refusing socket means no daemon. A timeout means a
         # live daemon is busy, and replacing it would disconnect the browser.
@@ -1503,7 +1528,7 @@ def ensure_daemon_running(port: int, idle_timeout_seconds: int = DEFAULT_IDLE_TI
         wait_for_daemon(port, process=process)
         response = send_request(port, "status", {})
         response.setdefault("started_pid", process.pid)
-        return response
+        return check_daemon_version(response, port)
 
 
 def build_daemon_parser() -> argparse.ArgumentParser:
