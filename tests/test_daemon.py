@@ -5,6 +5,7 @@ from unittest import mock
 
 from browse.daemon import (
     BrowseDaemon,
+    DaemonProtocolError,
     LocatorRecipe,
     ManagedPage,
     SIGNATURE_JS,
@@ -169,6 +170,13 @@ class FakePage:
 class FakeContext:
     def __init__(self, page):
         self.pages = [page]
+        self.routes = []
+
+    def route(self, glob, handler, times=None):
+        self.routes.append((glob, handler, times))
+
+    def unroute(self, glob, handler):
+        self.routes = [entry for entry in self.routes if entry[:2] != (glob, handler)]
 
 
 class FakeBrowser:
@@ -193,6 +201,37 @@ class DaemonTest(unittest.TestCase):
         item = response["groups"][0]["items"][0]
         self.assertIn("target_id", item)
         self.assertTrue(self.daemon.target_registry)
+
+    def test_route_fulfills_matches_logs_hit_and_clear_unroutes(self):
+        context = self.daemon.browser.contexts[0]
+        added = self.daemon.handle("route", {"action": "add", "glob": "**/scorecard", "status": 503, "body": "{}"})
+        route_id = added["route"]["route_id"]
+        glob, handler, times = context.routes[0]
+        self.assertEqual((glob, times), ("**/scorecard", None))
+
+        route = mock.Mock()
+        request = mock.Mock(method="GET", url="http://localhost/reports/164/scorecard")
+        request.frame.page = self.page
+        handler(route, request)
+
+        route.fulfill.assert_called_once_with(status=503, body="{}", content_type="application/json")
+        self.assertEqual(self.daemon.handle("route", {"action": "list"})["routes"][0]["hits"], 1)
+        self.assertEqual(self.daemon.handle("console", {})["entries"][-1]["type"], "route")
+
+        self.daemon.handle("route", {"action": "clear", "route_id": route_id})
+        self.assertEqual(context.routes, [])
+        self.assertEqual(self.daemon.routes, {})
+
+    def test_route_abort_and_unknown_clear(self):
+        self.daemon.handle("route", {"action": "add", "glob": "**/api/**", "abort": "failed", "times": 1})
+        _glob, handler, times = self.daemon.browser.contexts[0].routes[0]
+        self.assertEqual(times, 1)
+        route = mock.Mock()
+        handler(route, mock.Mock(method="GET", url="http://localhost/api/x"))
+        route.abort.assert_called_once_with("failed")
+        route.fulfill.assert_not_called()
+        with self.assertRaises(DaemonProtocolError):
+            self.daemon.handle("route", {"action": "clear", "route_id": "missing"})
 
     def test_assert_version_detects_external_state_change(self):
         managed = next(iter(self.daemon.pages.values()))

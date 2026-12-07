@@ -167,6 +167,25 @@ def build_parser() -> argparse.ArgumentParser:
     console_parser.add_argument("--port", type=int, default=None)
     console_parser.set_defaults(handler=cmd_console)
 
+    route_parser = subparsers.add_parser("route", help="Fulfill or abort matching network requests")
+    route_subparsers = route_parser.add_subparsers(dest="route_action", required=True)
+    route_add_parser = route_subparsers.add_parser("add", help="Add a route for a URL glob")
+    route_add_parser.add_argument("glob", help="Playwright URL glob, for example '**/reports/*/scorecard'")
+    route_add_parser.add_argument("--status", type=int, default=500)
+    route_add_parser.add_argument("--body", default="")
+    route_add_parser.add_argument("--content-type", default="application/json")
+    route_add_parser.add_argument("--abort", nargs="?", const="failed", default=None, help="Abort instead of fulfilling (optional error code, default: failed)")
+    route_add_parser.add_argument("--times", type=int, default=None, help="Only match this many requests")
+    route_add_parser.add_argument("--port", type=int, default=None)
+    route_add_parser.set_defaults(handler=cmd_route_add)
+    route_list_parser = route_subparsers.add_parser("list", help="List active routes")
+    route_list_parser.add_argument("--port", type=int, default=None)
+    route_list_parser.set_defaults(handler=cmd_route_list)
+    route_clear_parser = route_subparsers.add_parser("clear", help="Remove one route, or all routes")
+    route_clear_parser.add_argument("route_id", nargs="?", default=None)
+    route_clear_parser.add_argument("--port", type=int, default=None)
+    route_clear_parser.set_defaults(handler=cmd_route_clear)
+
     url_parser = subparsers.add_parser("url", help="Show the selected page URL and title")
     url_parser.add_argument("--port", type=int, default=None)
     url_parser.set_defaults(handler=cmd_url)
@@ -468,6 +487,27 @@ def cmd_screenshot(args) -> CommandResult:
 
 def cmd_console(args) -> CommandResult:
     return CommandResult(exit_code=0, data=_daemon_call(args, "console", {"limit": args.limit}))
+
+
+def cmd_route_add(args) -> CommandResult:
+    params = {
+        "action": "add",
+        "glob": args.glob,
+        "status": args.status,
+        "body": args.body,
+        "content_type": args.content_type,
+        "abort": args.abort,
+        "times": args.times,
+    }
+    return CommandResult(exit_code=0, data=_daemon_call(args, "route", params))
+
+
+def cmd_route_list(args) -> CommandResult:
+    return CommandResult(exit_code=0, data=_daemon_call(args, "route", {"action": "list"}))
+
+
+def cmd_route_clear(args) -> CommandResult:
+    return CommandResult(exit_code=0, data=_daemon_call(args, "route", {"action": "clear", "route_id": args.route_id}))
 
 
 def cmd_url(args) -> CommandResult:
