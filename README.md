@@ -109,6 +109,18 @@ browse back
 browse screenshot --output /tmp/page.png
 ```
 
+### Network routes
+
+`browse route` makes matching requests fail or return a fixed response in the attached browser. Routes apply to every tab in the context, stay active across reloads, and last until you clear them or the daemon stops. Each match is added to `browse console` with type `route`.
+
+```bash
+browse route add "**/reports/*/scorecard" --status 500 --body '{"error":"boom"}'
+browse route add "**/api/slow" --abort --abort-code timedout --times 1
+browse route list
+browse route clear <route_id>
+browse route clear
+```
+
 ### Convenience wrappers
 
 These now run through the same daemon/session model:

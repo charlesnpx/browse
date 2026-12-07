@@ -25,6 +25,25 @@ from browse.frameworks import framework_config
 from browse.protocol import DaemonResponse, json_safe, session_socket_path
 
 DEFAULT_IDLE_TIMEOUT_SECONDS = 900
+ROUTE_PUMP_INTERVAL_SECONDS = 0.05
+ROUTE_ABORT_CODES = frozenset(
+    {
+        "aborted",
+        "accessdenied",
+        "addressunreachable",
+        "blockedbyclient",
+        "blockedbyresponse",
+        "connectionaborted",
+        "connectionclosed",
+        "connectionfailed",
+        "connectionrefused",
+        "connectionreset",
+        "internetdisconnected",
+        "namenotresolved",
+        "timedout",
+        "failed",
+    }
+)
 
 INSPECT_JS = r"""
 (opts) => {
@@ -483,6 +502,29 @@ class ManagedPage:
     last_signature: str | None = None
 
 
+@dataclass
+class RouteRecord:
+    route_id: str
+    glob: str
+    status: int
+    body: str
+    content_type: str
+    abort: str | None
+    times: int | None
+    handler: Any = None
+    contexts: list[Any] = field(default_factory=list)
+    hits: int = 0
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "route_id": self.route_id,
+            "glob": self.glob,
+            "action": f"abort:{self.abort}" if self.abort else f"fulfill:{self.status}",
+            "times": self.times,
+            "hits": self.hits,
+        }
+
+
 class BrowseDaemon:
     def __init__(
         self,
@@ -501,6 +543,7 @@ class BrowseDaemon:
         self.pages: dict[int, ManagedPage] = {}
         self.selected_page_id: str | None = None
         self.target_registry: dict[tuple[str, str], LocatorRecipe] = {}
+        self.routes: dict[str, RouteRecord] = {}
         self.last_activity = time.time()
         self.pid = os.getpid()
         self.should_stop = False
@@ -562,7 +605,7 @@ class BrowseDaemon:
                 managed,
                 {
                     "type": "requestfailed",
-                    "message": f"{request.method} {request.url} -> {request.failure.error_text if request.failure else 'unknown error'}",
+                    "message": f"{request.method} {request.url} -> {request.failure or 'unknown error'}",
                 },
             ),
         )
@@ -764,6 +807,8 @@ class BrowseDaemon:
             managed = self._selected_page()
             self._sync_state_version(managed)
             return self._make_response(command, managed, payload={"pages": self._page_list()})
+        if command == "route":
+            return self._cmd_route(params)
         if command == "select-page":
             page_id = params["page_id"]
             self.refresh_pages()
@@ -839,6 +884,122 @@ class BrowseDaemon:
             handler = getattr(self, f"_cmd_{command.replace('-', '_')}")
             return handler(managed, params)
         raise DaemonProtocolError("unknown_command", f"Unsupported daemon command `{command}`.")
+
+    def _cmd_route(self, params: dict[str, Any]) -> dict[str, Any]:
+        action = params.get("action")
+        if action == "add":
+            record = self._add_route(params)
+            payload: dict[str, Any] = {"route": record.describe()}
+        elif action == "list":
+            payload = {"routes": [record.describe() for record in self.routes.values()]}
+        elif action == "clear":
+            route_id = params.get("route_id")
+            if route_id is not None and route_id not in self.routes:
+                raise DaemonProtocolError("unknown_route", f"Unknown route_id `{route_id}`.")
+            targets = [route_id] if route_id is not None else list(self.routes.keys())
+            for target in targets:
+                self._remove_route(self.routes.pop(target))
+            payload = {"cleared": targets}
+        else:
+            raise DaemonProtocolError("invalid_route", "Use `browse route add`, `list`, or `clear`.")
+        managed = None
+        if self.selected_page_id is not None:
+            try:
+                managed = self._selected_page()
+            except DaemonProtocolError:
+                managed = None
+        return self._make_response("route", managed, payload=payload)
+
+    def _add_route(self, params: dict[str, Any]) -> RouteRecord:
+        if self.browser is None:
+            raise DaemonProtocolError("browser_disconnected", "The browse session is not attached to Chrome anymore.")
+        contexts = list(self.browser.contexts)
+        if not contexts:
+            raise DaemonProtocolError("no_context", "No browser context is available to route.")
+        abort = params.get("abort")
+        if abort is not None and abort not in ROUTE_ABORT_CODES:
+            raise DaemonProtocolError(
+                "invalid_route",
+                f"Unknown abort code `{abort}`. Use one of: {', '.join(sorted(ROUTE_ABORT_CODES))}.",
+            )
+        times = params.get("times")
+        times = int(times) if times is not None else None
+        if times is not None and times < 1:
+            raise DaemonProtocolError("invalid_route", "--times must be at least 1.")
+        status = params.get("status")
+        status = int(status) if status is not None else 500
+        if not 100 <= status <= 599:
+            raise DaemonProtocolError("invalid_route", "--status must be an HTTP status code from 100 to 599.")
+        record = RouteRecord(
+            route_id=uuid.uuid4().hex[:8],
+            glob=params["glob"],
+            status=status,
+            body=params.get("body") or "",
+            content_type=params.get("content_type") or "application/json",
+            abort=abort,
+            times=times,
+        )
+
+        def handler(route: Any, request: Any, record: RouteRecord = record) -> None:
+            record.hits += 1
+            if record.times is not None and record.hits >= record.times:
+                self.routes.pop(record.route_id, None)
+            action = f"abort:{record.abort}" if record.abort else str(record.status)
+            self._log_route_hit(request, f"{action} {request.method} {request.url} (route {record.route_id})")
+            if record.abort:
+                route.abort(record.abort)
+            else:
+                route.fulfill(status=record.status, body=record.body, content_type=record.content_type)
+
+        record.handler = handler
+        try:
+            for context in contexts:
+                if record.times is None:
+                    context.route(record.glob, handler)
+                else:
+                    context.route(record.glob, handler, times=record.times)
+                record.contexts.append(context)
+        except Exception:
+            self._remove_route(record)
+            raise
+        self.routes[record.route_id] = record
+        return record
+
+    @staticmethod
+    def _remove_route(record: RouteRecord) -> None:
+        for context in record.contexts:
+            try:
+                context.unroute(record.glob, record.handler)
+            except Exception:
+                pass
+
+    def _log_route_hit(self, request: Any, message: str) -> None:
+        try:
+            page = request.frame.page
+        except Exception:
+            page = None
+        if page is not None and id(page) not in self.pages:
+            try:
+                self.refresh_pages()
+            except Exception:
+                pass
+        managed = self.pages.get(id(page)) if page is not None else None
+        if managed is None and self.selected_page_id is not None:
+            managed = next((item for item in self.pages.values() if item.page_id == self.selected_page_id), None)
+        if managed is not None:
+            self._append_console_entry(managed, {"type": "route", "message": message})
+
+    def pump_events(self) -> None:
+        try:
+            self.refresh_pages()
+        except Exception:
+            return
+        for managed in list(self.pages.values()):
+            try:
+                managed.page.wait_for_timeout(1)
+                return
+            except Exception:
+                continue
 
     def _cmd_click(self, managed: ManagedPage, params: dict[str, Any]) -> dict[str, Any]:
         locator = self._resolve_recipe(managed, params["target_id"])
@@ -1200,14 +1361,18 @@ class BrowseDaemonServer:
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(str(self.daemon.socket_path))
         server.listen()
-        server.settimeout(1.0)
         try:
             while not self.daemon.should_stop:
                 if time.time() - self.daemon.last_activity > self.daemon.idle_timeout_seconds:
                     break
+                # Playwright's sync API only dispatches route callbacks while a
+                # Playwright call is running, so poll it while routes exist.
+                server.settimeout(ROUTE_PUMP_INTERVAL_SECONDS if self.daemon.routes else 1.0)
                 try:
                     conn, _addr = server.accept()
                 except socket.timeout:
+                    if self.daemon.routes:
+                        self.daemon.pump_events()
                     continue
                 with conn:
                     request: dict[str, Any] = {"command": "unknown", "params": {}}
